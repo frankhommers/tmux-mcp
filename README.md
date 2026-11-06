@@ -223,6 +223,10 @@ these paths, so it cannot answer its own request:
    tmux set -pu @dispatch                 # take the tag off
    ```
 
+   Or put [`examples/dtag`](examples/dtag) on your `PATH` and type
+   `dtag infrastructure`, `dtag -w …` for the window, `dtag -u` to remove it,
+   or just `dtag` to see the current tag.
+
    The tag is sent along with each candidate, and dispatch hands the pane over
    without asking when a word in the tag names a folder of the agent's working
    directory, its session id, or `*` for any agent. The tag lives and dies with

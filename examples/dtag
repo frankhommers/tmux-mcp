@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+#
+# dtag — tag the tmux pane you are in for tmux-dispatch
+#
+# Usage:
+#   dtag                     show this pane's tag (its own, or its window's)
+#   dtag infrastructure      agents working in an "infrastructure" folder get this pane
+#   dtag infra ops           several words: any one of them may match
+#   dtag -w infrastructure   the same for every pane in this window
+#   dtag -u                  remove this pane's tag (dtag -w -u: the window's)
+#
+# A word names a folder of the agent's working directory, its session id, a
+# path glob when it contains a /, or * for any agent. Dispatch hands a tagged
+# pane over without asking. Needs tmux-mcp 0.6.0 or later.
+#
+# Always the pane this shell runs in ($TMUX_PANE), not whichever pane is active.
+#
+
+set -euo pipefail
+
+usage() { sed -n '3,16s/^# \{0,1\}//p' "$0"; }
+
+if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
+  usage
+  exit 0
+fi
+if [[ -z "${TMUX_PANE:-}" ]]; then
+  echo "dtag: not inside tmux" >&2
+  exit 1
+fi
+
+scope=-p
+if [[ "${1:-}" == -w ]]; then
+  scope=-w
+  shift
+fi
+
+if [[ "${1:-}" == -u ]]; then
+  tmux set-option "$scope" -u -t "$TMUX_PANE" @dispatch
+  exit 0
+fi
+
+if [[ $# -eq 0 ]]; then
+  if [[ "$scope" == -w ]]; then
+    tag=$(tmux show-options -wqv -t "$TMUX_PANE" @dispatch)
+  else
+    tag=$(tmux display-message -p -t "$TMUX_PANE" '#{@dispatch}')
+  fi
+  echo "${tag:-(no tag)}"
+  exit 0
+fi
+
+tmux set-option "$scope" -t "$TMUX_PANE" @dispatch "$*"
