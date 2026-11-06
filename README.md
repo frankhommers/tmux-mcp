@@ -50,7 +50,7 @@ npx --prefer-online -y github:frankhommers/tmux-mcp
 The `--prefer-online` flag tells npx to check for updates instead of using a stale cached version. The `-y` flag skips the install confirmation prompt.
 
 This installs this fork directly from GitHub. For a fixed release, use
-`github:frankhommers/tmux-mcp#v0.5.0` in place of the package reference.
+`github:frankhommers/tmux-mcp#v0.6.0` in place of the package reference.
 See the [release notes](https://github.com/frankhommers/tmux-mcp/releases).
 
 To register it with an MCP client, the exact command depends on the client. For example, with Claude Code:
@@ -213,6 +213,22 @@ these paths, so it cannot answer its own request:
    agent restarts its MCP servers: a kept pane is bound to that value. Without
    a session id, dispatch tells agents apart per server process and binds kept
    panes to the directory, as before.
+
+   **Tag a pane for an agent.** Instead of answering every request, mark the
+   pane in tmux itself, from inside it:
+
+   ```bash
+   tmux set -p @dispatch infrastructure   # agents working in infrastructure get it
+   tmux set -w @dispatch infrastructure   # the same, for every pane in this window
+   tmux set -pu @dispatch                 # take the tag off
+   ```
+
+   The tag is sent along with each candidate, and dispatch hands the pane over
+   without asking when a word in the tag names a folder of the agent's working
+   directory, its session id, or `*` for any agent. The tag lives and dies with
+   the pane, so unlike a rule it never outlasts what it points at; after a tmux
+   restart, set it again. Never a pane another agent holds, and only the
+   suggested one when the agent suggested one.
 
 2. **The CLI** — from any shell, including over SSH:
 

@@ -10,7 +10,7 @@ own types and agree at runtime through `PROTOCOL_VERSION`.
 
 ## Version
 
-`PROTOCOL_VERSION` is a string `"<major>.<minor>"`, currently **`1.8`**.
+`PROTOCOL_VERSION` is a string `"<major>.<minor>"`, currently **`1.9`**.
 
 - Equal majors connect. A higher minor on either side is fine: unknown
   message types and unknown fields are ignored.
@@ -41,7 +41,7 @@ First message on every connection. Dispatch answers `welcome` or `refuse`.
 ```json
 {
   "type": "hello",
-  "protocolVersion": "1.8",
+  "protocolVersion": "1.9",
   "agent": {
     "instanceId": "0f0d8f6c-6a1f-4a3e-9a02-2b0e2f9a1d77",
     "tmuxServer": "/private/tmp/tmux-501/default:16186:1788462695",
@@ -100,7 +100,8 @@ A pane request that needs a human.
   "createdAt": 1788390336742,
   "expiresAt": 1788392136742,
   "candidates": [
-    { "id": "%3", "label": "%3  app:code.1  zsh  \"~/Repos/app\"" }
+    { "id": "%3", "label": "%3  app:code.1  zsh  \"~/Repos/app\"" },
+    { "id": "%7", "label": "%7  app:ops.0  ssh  \"deploy\"", "tag": "app" }
   ],
   "suggested": "%56"
 }
@@ -108,6 +109,9 @@ A pane request that needs a human.
 
 `candidates` is a snapshot. It is advisory: the human may answer with any
 pane that exists when they answer, and the MCP server validates it then.
+
+`tag` (1.9, optional) is the candidate's `@dispatch` tmux option; see
+[Pane tags](#pane-tags-19). Absent when unset.
 
 `suggested` is an optional target the agent already has in mind, for instance
 because a human named it in the task. It is a hint shown next to the request:
@@ -154,7 +158,8 @@ Everything this server currently holds, sent after every handshake and again
 whenever a grant is added or taken away. It is a full list, not a delta: the
 last one received is the truth, so a restarted dispatch relearns the state
 from the next report. `reason` is why the pane was asked for; it outlives the
-request, which is gone once answered.
+request, which is gone once answered. `tag` (1.9, optional) is the `@dispatch`
+tag the target carried when it was handed over.
 
 ```json
 {
@@ -165,7 +170,8 @@ request, which is gone once answered.
       "kind": "pane",
       "label": "%3  main:code.1  zsh",
       "since": 1737000000000,
-      "reason": "run the test suite"
+      "reason": "run the test suite",
+      "tag": "app"
     }
   ]
 }
@@ -202,12 +208,43 @@ macOS renames itself per network (`Franks-MBP16.local`,
 `Franks-MBP16.lan`); the restart cleanup and inventory validation compare the
 same way.
 
+## Pane tags (1.9)
+
+A human marks a pane for an agent in tmux itself, from inside that pane:
+
+```sh
+tmux set -p @dispatch infrastructure   # this pane goes to agents in infrastructure
+tmux set -w @dispatch infrastructure   # every pane in this window
+tmux set -pu @dispatch                 # take the tag off again
+```
+
+The MCP server reads the option when it builds candidates and reports it as
+`tag`. A pane without its own tag inherits its window's; a window candidate
+carries only the window's own tag. The MCP server attaches no meaning to the
+value: dispatch decides.
+
+Dispatch hands a tagged candidate to an agent without asking when one word of
+the tag (words are separated by spaces or commas) names that agent:
+
+- `*` names every agent;
+- a word containing `/` is a glob over the agent's working directory;
+- any other word names the agent's `sessionId`, or one folder of its working
+  directory, so `infrastructure` covers `~/Repos/infrastructure` and any
+  worktree below a folder of that name.
+
+The tag lives exactly as long as the pane it is on, which is the lifetime of
+the ids it would otherwise have to remember. Setting one needs access to the
+tmux server, which already means being able to type into the pane, so a tag
+grants nothing its author could not already do. The usual limits still hold:
+a candidate another live agent holds is never handed out again, and an agent
+that suggested a target only gets that one. Standing rules are tried first.
+
 ## Messages: dispatch → server
 
 ### `welcome`
 
 ```json
-{ "type": "welcome", "protocolVersion": "1.8", "account": "frankhommers" }
+{ "type": "welcome", "protocolVersion": "1.9", "account": "frankhommers" }
 ```
 
 ### `refuse`

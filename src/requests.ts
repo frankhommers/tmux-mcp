@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { GrantKind } from './grants.js';
 import { isPaneGranted, isWindowGranted } from './grants.js';
-import { listAllPanes, getPaneLocation, executeTmux, tmuxServerFingerprint } from './tmux.js';
+import { listAllPanes, getPaneLocation, executeTmux, tmuxServerFingerprint, windowTag } from './tmux.js';
 import {
   isExcludedPane,
   getScopeMode,
@@ -18,6 +18,8 @@ export interface Candidate {
   label: string;
   windowId: string;
   sessionId: string;
+  /** The `@dispatch` tag a human put on it, when there is one. */
+  tag?: string;
 }
 
 export type Answer =
@@ -168,6 +170,7 @@ export async function buildCandidates(kind: GrantKind): Promise<Candidate[]> {
         label: `${pane.paneId}  ${pane.sessionName}:${pane.windowName}.${pane.paneIndex}  ${pane.currentCommand}  "${pane.title}"`,
         windowId: pane.windowId,
         sessionId: pane.sessionId,
+        ...(pane.tag ? { tag: pane.tag } : {}),
       });
     } else {
       if (seenWindows.has(pane.windowId)) continue;
@@ -181,7 +184,16 @@ export async function buildCandidates(kind: GrantKind): Promise<Candidate[]> {
       });
     }
   }
+  if (kind === 'window') {
+    const tags = await Promise.all(candidates.map(candidate => windowTag(candidate.id)));
+    tags.forEach((tag, index) => { if (tag) candidates[index].tag = tag; });
+  }
   return candidates;
+}
+
+/** A candidate as it goes over the wire: no tmux internals, the tag only when set. */
+export function wireCandidate(candidate: Candidate): { id: string; label: string; tag?: string } {
+  return { id: candidate.id, label: candidate.label, ...(candidate.tag ? { tag: candidate.tag } : {}) };
 }
 
 /**

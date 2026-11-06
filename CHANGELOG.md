@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0 — 2026-11-06
+
+### Tag a pane for an agent
+
+- A pane's `@dispatch` tmux option (`tmux set -p @dispatch <project>`) now goes
+  to dispatch with each candidate, and with the grant it becomes. A pane
+  inherits its window's tag; a window candidate carries only its own.
+- Protocol 1.9 adds the optional `tag` to candidates and grants. Dispatch 1.9
+  hands a tagged pane to a matching agent without asking; 1.8 peers ignore it.
+
 ## 0.5.0 — 2026-11-05
 
 ### A tmux server that is gone takes its assignments along

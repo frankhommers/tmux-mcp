@@ -24,6 +24,35 @@ test('listAllPanes reports ids, names and current command', async () => {
   }
 });
 
+test('a @dispatch tag reaches pane and window candidates, window tags staying per window', async () => {
+  const { buildCandidates } = await import('../build/requests.js');
+  const sessionName = `tmux-mcp-tag-${process.pid}-${randomUUID()}`;
+  await executeTmux(['new-session', '-d', '-s', sessionName]);
+  try {
+    await executeTmux(['split-window', '-t', sessionName]);
+    const [first, second] = (await listAllPanes()).filter(p => p.sessionName === sessionName);
+    await executeTmux(['set-option', '-p', '-t', second.paneId, '@dispatch', 'infrastructure']);
+    // The tagged pane is the active one, so a format would leak its tag to the window.
+    await executeTmux(['select-pane', '-t', second.paneId]);
+
+    const panes = await buildCandidates('pane');
+    assert.equal(panes.find(c => c.id === second.paneId)?.tag, 'infrastructure');
+    assert.equal(panes.find(c => c.id === first.paneId)?.tag, undefined);
+    let windows = await buildCandidates('window');
+    assert.equal(windows.find(c => c.id === first.windowId)?.tag, undefined);
+
+    await executeTmux(['set-option', '-w', '-t', first.windowId, '@dispatch', 'ops']);
+    windows = await buildCandidates('window');
+    assert.equal(windows.find(c => c.id === first.windowId)?.tag, 'ops');
+    // A pane inherits its window's tag unless it has its own.
+    const inherited = await buildCandidates('pane');
+    assert.equal(inherited.find(c => c.id === first.paneId)?.tag, 'ops');
+    assert.equal(inherited.find(c => c.id === second.paneId)?.tag, 'infrastructure');
+  } finally {
+    await executeTmux(['kill-session', '-t', sessionName]);
+  }
+});
+
 import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

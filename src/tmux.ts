@@ -1450,8 +1450,20 @@ export interface TmuxPaneInventory {
   windowName: string;
   paneIndex: string;
   currentCommand: string;
+  /**
+   * The pane's `@dispatch` option, or '' when unset. A pane inherits it from
+   * its window, so tagging a window tags every pane in it.
+   */
+  tag: string;
   title: string;
 }
+
+/**
+ * The tmux user option a human sets to say which agents may have a pane
+ * without being asked: `tmux set -p @dispatch <project>`. tmux-mcp only
+ * reports it; dispatch decides what it means.
+ */
+export const DISPATCH_TAG_OPTION = '@dispatch';
 
 /**
  * Field separator for the inventory format.
@@ -1472,13 +1484,13 @@ const INVENTORY_SEP = '|~|';
 export async function listAllPanes(): Promise<TmuxPaneInventory[]> {
   const format = [
     '#{pane_id}', '#{window_id}', '#{session_id}', '#{session_name}',
-    '#{window_name}', '#{pane_index}', '#{pane_current_command}', '#{pane_title}',
+    '#{window_name}', '#{pane_index}', '#{pane_current_command}', `#{${DISPATCH_TAG_OPTION}}`, '#{pane_title}',
   ].join(INVENTORY_SEP);
   const output = await executeTmux(['list-panes', '-a', '-F', format]);
   if (!output) return [];
   return output.split('\n').flatMap(line => {
     const f = line.split(INVENTORY_SEP);
-    if (f.length < 8) return [];
+    if (f.length < 9) return [];
     return [{
       paneId: f[0],
       windowId: f[1],
@@ -1487,10 +1499,24 @@ export async function listAllPanes(): Promise<TmuxPaneInventory[]> {
       windowName: f[4],
       paneIndex: f[5],
       currentCommand: f[6],
+      tag: f[7].trim(),
       // A title containing the separator would otherwise be truncated.
-      title: f.slice(7).join(INVENTORY_SEP),
+      title: f.slice(8).join(INVENTORY_SEP),
     }];
   });
+}
+
+/**
+ * A window's own `@dispatch` option, or '' when unset. Not readable from a
+ * list-windows format: there `#{@dispatch}` resolves through the active pane,
+ * so a tag on one pane would seem to cover the whole window.
+ */
+export async function windowTag(windowId: string): Promise<string> {
+  try {
+    return (await executeTmux(['show-options', '-wqv', '-t', windowId, DISPATCH_TAG_OPTION])).trim();
+  } catch {
+    return '';
+  }
 }
 
 /** Every window id on the tmux server. Used to prune stale grants. */

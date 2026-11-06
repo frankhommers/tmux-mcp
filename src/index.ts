@@ -10,7 +10,7 @@ import { createProgressEmitter } from './progress.js';
 import { ResourceChangeWatcher } from './control-mode.js';
 import { isGrantCliCommand, runGrantCli } from './cli-grant.js';
 import { addGrant, listGrants, revokeGrant, pruneGrants, grantsServer, forgetGrantsOn } from './grants.js';
-import { buildCandidates, createRequest, getRequest, answerRequest, waitForAnswer, onRequestSettled, onRequestExpired, expireRequests, getLastRefusal } from './requests.js';
+import { buildCandidates, wireCandidate, createRequest, getRequest, answerRequest, waitForAnswer, onRequestSettled, onRequestExpired, expireRequests, getLastRefusal } from './requests.js';
 import type { Answer, PaneRequest } from './requests.js';
 import { resolveRequestsDir, writeRequestFile, removeRequestFiles, startAnswerWatcher } from './requests-dir.js';
 import { spawnAssignHook } from './assign-hook.js';
@@ -120,7 +120,7 @@ let assignHookPath: string | undefined;
  * purpose rather than a bare `%3`, without the grant store learning anything
  * about tmux. The reason outlives the request, which is deleted once answered.
  */
-const grantContext = new Map<string, { label: string; reason: string }>();
+const grantContext = new Map<string, { label: string; reason: string; tag?: string }>();
 
 function describeTarget(target: string, request: PaneRequest): string {
   return request.candidates.find(candidate => candidate.id === target)?.label ?? target;
@@ -1003,7 +1003,7 @@ if (humanAssigned) {
               kind: created.kind,
               createdAt: created.createdAt,
               expiresAt: created.createdAt + REQUEST_EXPIRY_MS,
-              candidates: created.candidates.map(c => ({ id: c.id, label: c.label })),
+              candidates: created.candidates.map(wireCandidate),
               suggested: created.suggested,
             });
             cleanups.push(() => agentSocket?.withdraw(created.id, 'answered_elsewhere'));
@@ -1895,7 +1895,7 @@ async function main() {
         url: dispatchUrl,
         token: dispatchToken,
         scope: getScopeMode(),
-        clientVersion: 'tmux-mcp/0.5.0',
+        clientVersion: 'tmux-mcp/0.6.0',
         onValidate: tmux.validateTmuxTargets,
         // Known once the client has initialised, which is before any tool can
         // make this server dial dispatch.
@@ -1911,13 +1911,14 @@ async function main() {
           const request = getRequest(id);
           if (!request) return [];
           const candidates = await buildCandidates(request.kind);
-          return candidates.map(c => ({ id: c.id, label: c.label }));
+          return candidates.map(wireCandidate);
         },
         listGrants: () => listGrants().map(grant => ({
           target: grant.id,
           kind: grant.kind,
           label: grantContext.get(grant.id)?.label ?? grant.id,
           reason: grantContext.get(grant.id)?.reason,
+          ...(grantContext.get(grant.id)?.tag ? { tag: grantContext.get(grant.id)!.tag } : {}),
           since: grant.since ?? 0,
         })),
         onRevoke: target => {
@@ -1977,7 +1978,8 @@ async function main() {
             windowId: answer.windowId,
             sessionId: answer.sessionId,
           }, answer.tmuxServer);
-          const context = { label: describeTarget(answer.target, request), reason: request.reason };
+          const tag = request.candidates.find(candidate => candidate.id === answer.target)?.tag;
+          const context = { label: describeTarget(answer.target, request), reason: request.reason, ...(tag ? { tag } : {}) };
           grantContext.set(answer.target, context);
           logToClient('info', `assigned ${answer.target} via ${answer.via}`);
           try { server.sendResourceListChanged(); } catch { /* ignore */ }

@@ -8,7 +8,7 @@
  */
 
 /** "<major>.<minor>". Same major connects; different major refuses. */
-export const PROTOCOL_VERSION = '1.8';
+export const PROTOCOL_VERSION = '1.9';
 
 export function protocolMajor(version: string): string {
   return version.split('.')[0] ?? '';
@@ -46,6 +46,8 @@ export interface AgentIdentity {
 export interface WireCandidate {
   id: string;
   label: string;
+  /** 1.9: the `@dispatch` option a human set on it. Absent when unset. */
+  tag?: string;
 }
 
 /** A resource a human has handed to this agent, as dispatch sees it. */
@@ -56,6 +58,8 @@ export interface WireGrant {
   since: number;
   /** Why it was asked for. Outlives the request, which is gone once answered. */
   reason?: string;
+  /** 1.9: the `@dispatch` tag it carried when it was handed over. */
+  tag?: string;
 }
 
 export type ServerToDispatch =
