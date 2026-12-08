@@ -94,11 +94,11 @@ npx --prefer-online -y github:frankhommers/tmux-mcp --scope=session --default-sp
 | `--human-assigned` | `TMUX_MCP_HUMAN_ASSIGNED` | off | Start with no access; a human assigns every pane (see below) |
 | `--dispatch-url=<url>` | `TMUX_MCP_DISPATCH_URL` | — | Optional dispatcher WebSocket URL; used only with human-assigned access |
 | `--dispatch-token=<token>` | `TMUX_MCP_DISPATCH_TOKEN` | paired credential | Optional shared deployment token; normally use `dispatch-login` |
-| `--session-id=<value>` | `TMUX_MCP_SESSION_ID` | — | Name the agent session for dispatch (see below) |
+| `--session-id=<value>` | `TMUX_MCP_SESSION_ID` | — | Name the agent session, for dispatch and for keeping assigned panes across a server restart (see below) |
 | `--session-id-env=<VAR,...>` | `TMUX_MCP_SESSION_ID_ENV` | — | Read the session id from the first of these variables that is set |
 | `--assign-hook=<path>` | `TMUX_MCP_ASSIGN_HOOK` | — | Script that asks the human (see below) |
 | `--requests-dir=<path>` | `TMUX_MCP_REQUESTS_DIR` | `~/.tmux-mcp/requests` | Where pending pane requests are stored |
-| `--shell-type=bash\|zsh\|fish` (`-s`) | — | — | Shell type for the target pane |
+| `--shell=detect\|ask\|windows\|macos\|linux\|pwsh` | `TMUX_MCP_SHELL` | `detect` | Which shell panes run, or how to find out (see [Windows panes](#windows-panes-and-other-shells)) |
 
 #### Scope
 
@@ -245,6 +245,23 @@ these paths, so it cannot answer its own request:
 3. **An assign hook** — your own script; mainly to notify you, though it may
    answer by printing an id.
 
+**Assigned panes survive a restart of the server.** Some agent hosts restart
+their MCP servers in the middle of a conversation; T3 Code does so when you
+press stop. Grants live in the server process, so without help the agent
+would have to ask for its pane again. When a session id is configured
+(`--session-id` or `--session-id-env`, as above), the server keeps what the
+session holds in a global tmux option and a new server for the same session
+takes it back at startup, without asking anyone:
+
+```bash
+tmux show-options -g | grep mcp_grants   # one option per session, value is JSON
+```
+
+This works with any channel, dispatch or not. Only panes and windows that
+still exist come back. The option lives in the tmux server itself, so a reboot
+or a new tmux server starts empty, and nothing is written to disk. Without a
+session id nothing is kept and the agent asks again, as before.
+
 There is deliberately **no MCP elicitation**. Prompting inside the agent's
 client showed a list frozen at the moment the agent asked, behaved differently
 per client, and produced a second prompt whenever a hook was also configured.
@@ -279,6 +296,58 @@ Ready-made examples in [`examples/assign-hooks/`](examples/assign-hooks):
 > server entirely. `--human-assigned` restricts this MCP server, not tmux.
 > Anything that can write to the requests directory can assign a pane, so it
 > is created `0700`.
+
+#### Windows panes and other shells
+
+tmux runs locally, but a pane may be an SSH session into a Windows machine.
+tmux then only sees `ssh`, while the commands land in cmd or PowerShell.
+Every tool that runs a tracked command (`execute-command-*`, `file-upload`,
+`file-download`) therefore wraps it for the pane's shell:
+
+| Shell | Wrapper | The command you pass is |
+|-------|---------|-------------------------|
+| macOS, Linux | `sh -c '…'` | sh |
+| Windows (cmd, PowerShell, even Git Bash) | `powershell -NoProfile -EncodedCommand <base64>` | PowerShell |
+| `pwsh` on macOS/Linux | `pwsh -NoProfile -EncodedCommand <base64>` | PowerShell |
+
+The encoded script needs no quoting in any shell that starts it, which is why
+one Windows wrapper covers cmd and PowerShell alike.
+
+Which one a pane gets is decided per command, most specific first:
+
+1. the tool's `shell` argument (the agent passes it when you told it);
+2. the pane's `@mcp_shell` tmux option, or its window's:
+   `tmux set -p @mcp_shell windows` (`tmux set -pu @mcp_shell` clears it);
+3. a fixed `--shell=windows|macos|linux|pwsh` on the server;
+4. with `--shell=ask`: nothing more. The call fails and tells the agent to ask
+   you;
+5. with `--shell=detect` (the default), in order, stopping at the first answer:
+   the foreground process is a local shell (POSIX); the pane title is a
+   Windows shell (ConPTY sets it to e.g. `…\powershell.exe`); the screen
+   ends in a default `PS C:\…>` or `C:\…>` prompt; and as a last resort a
+   one-line probe, `echo TMUXMCP<nonce>_%OS%_$PSVersionTable`, which sh, cmd
+   and PowerShell each echo differently. A detection holds until the pane's
+   process changes. When nothing answers, the call fails as with `ask`.
+
+The agent is told up front: `list-panes` gives each pane a `shell` field
+(`posix`, `windows`, `pwsh`, or `null` while only the probe could tell), a
+granted pane comes with a `Shell:` line, and so does every command result.
+None of these type anything into a pane.
+
+With human-assigned access you can name the shell while handing the pane over
+(`tmux-mcp grant <request> <pane> --shell=windows`, or in dispatch); it is
+stored as the pane's `@mcp_shell`.
+
+A command whose start marker has not appeared after 10 seconds is reported as
+not started, with the last lines of the pane, instead of waiting for a
+timeout. That is what a wrong shell looks like.
+
+Limits on Windows: the encoded line must fit cmd's 8191 characters (a command
+of roughly 2800 characters); `file-upload` sends larger files in steps of
+~1.3 KB, so 100 KB takes a while; `permissions` is not supported; timeouts are
+enforced with Ctrl-C; output passes through PowerShell's pipeline, so use
+`rawMode` for interactive programs. `capture-last-*` needs OSC 133, which cmd
+and PowerShell do not emit.
 
 ## Available Resources
 

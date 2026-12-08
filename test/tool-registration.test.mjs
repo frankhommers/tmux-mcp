@@ -40,6 +40,7 @@ test('discovers execute-command-wait-for-content with focused guidance and schem
       'timeoutSeconds',
       'pollIntervalMs',
       'suppressHistory',
+      'shell',
     ].sort());
     assert.deepEqual([...(tool.inputSchema.required ?? [])].sort(), [
       'paneId',

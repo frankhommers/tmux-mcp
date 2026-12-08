@@ -5,11 +5,12 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import * as tmux from "./tmux.js";
-import { initScope, assertInScope, setActionConfirmer, isScopeActive, isInScope, isWindowScope, getScopeMode, initExcludeSelf, isExcludedPane, getExcludedPaneId, getSelfPaneId, ensureScopeResolved, initHumanAssigned, isHumanAssigned, isVisibleInScope } from "./scope.js";
+import { setGrantsReady, initScope, assertInScope, acquirePaneAccess, setActionConfirmer, setPaneLocker, PaneBusyError, isScopeActive, isInScope, isWindowScope, getScopeMode, initExcludeSelf, isExcludedPane, getExcludedPaneId, getSelfPaneId, ensureScopeResolved, initHumanAssigned, isHumanAssigned, isVisibleInScope } from "./scope.js";
 import { createProgressEmitter } from './progress.js';
 import { ResourceChangeWatcher } from './control-mode.js';
 import { isGrantCliCommand, runGrantCli } from './cli-grant.js';
-import { addGrant, listGrants, revokeGrant, pruneGrants, grantsServer, forgetGrantsOn } from './grants.js';
+import { addGrant, listGrants, revokeGrant, pruneGrants, grantsServer, forgetGrantsOn, onGrantsChanged } from './grants.js';
+import { loadSessionGrants, listAllSessionGrants, restorableGrants, saveSessionGrants } from './grant-store.js';
 import { buildCandidates, wireCandidate, createRequest, getRequest, answerRequest, waitForAnswer, onRequestSettled, onRequestExpired, expireRequests, getLastRefusal } from './requests.js';
 import type { Answer, PaneRequest } from './requests.js';
 import { resolveRequestsDir, writeRequestFile, removeRequestFiles, startAnswerWatcher } from './requests-dir.js';
@@ -19,6 +20,8 @@ import { TmuxServerWatch } from './tmux-watch.js';
 import { sessionIdSource } from './t3-session.js';
 import { isPairCliCommand, runPairCli } from './cli-pair.js';
 import { tokenFor } from './credentials.js';
+import { initShellMode, resolvePaneShell, peekPaneShell, shellName, shellNote, parseShellMode, dialectForMode, SHELL_MODES, SHELL_OPTION } from './pane-shell.js';
+import type { ShellDialect, ShellSource } from './pane-shell.js';
 
 // Default split direction for split-pane and new-pane tools
 let defaultSplitDirection: 'horizontal' | 'vertical' = 'horizontal';
@@ -93,6 +96,29 @@ function progressTokenNote(): string {
   return "When the client sends a `progressToken` (per the MCP spec), the cap above does NOT apply — `timeoutSeconds`/`seconds` is honored as-is. The first `notifications/progress` message is emitted after the first successful poll that leaves the operation pending (or the first sleep tick), then approximately every 25s after successful pending polls/ticks. If polling fails or hangs, no notification is emitted. When the client does not send a token, the cap is enforced.";
 }
 
+// Optional per-call shell override, shared by every tool that types a wrapped command.
+const shellArg = z.string().optional().describe(
+  `Which system the pane's shell belongs to: ${SHELL_MODES.join(', ')}. Usually omit it: the server uses the pane's ${SHELL_OPTION} option, its --shell setting, or detection. ` +
+  "Pass it when the user told you, or when an earlier call said the shell is unknown. On 'windows' and 'pwsh' panes the command is PowerShell, not sh."
+);
+
+/** The wrapper a pane needs, as options for the tmux helpers. */
+async function shellOptions(paneId: string, requested?: string): Promise<{ dialect: ShellDialect; shellSource: ShellSource }> {
+  const resolved = await resolvePaneShell(paneId, requested);
+  return { dialect: resolved.dialect, shellSource: resolved.source };
+}
+
+/** The `Shell:` line for a result, from the options a command was typed with. */
+function noteFor(opts: { dialect: ShellDialect; shellSource: ShellSource }): string {
+  return shellNote({ dialect: opts.dialect, source: opts.shellSource });
+}
+
+/** `\nShell: …` for a tracked command; nothing for rawMode, which no wrapper touched. */
+function commandShellLine(command: { rawMode?: boolean; dialect?: ShellDialect; shellSource?: ShellSource }): string {
+  if (command.rawMode || !command.dialect) return '';
+  return `\n${shellNote({ dialect: command.dialect, source: command.shellSource ?? 'server --shell' })}`;
+}
+
 // Create MCP server
 const server = new McpServer({
   name: "tmux-mcp",
@@ -120,7 +146,7 @@ let assignHookPath: string | undefined;
  * purpose rather than a bare `%3`, without the grant store learning anything
  * about tmux. The reason outlives the request, which is deleted once answered.
  */
-const grantContext = new Map<string, { label: string; reason: string; tag?: string }>();
+const grantContext = new Map<string, { label: string; reason: string; tag?: string; shell?: string }>();
 
 function describeTarget(target: string, request: PaneRequest): string {
   return request.candidates.find(candidate => candidate.id === target)?.label ?? target;
@@ -151,10 +177,110 @@ async function describeGrantedTarget(target: string, kind: 'pane' | 'window'): P
 // The dispatch service, when one is configured. Null means every request is
 // answered through the requests directory and the grant CLI.
 let agentSocket: AgentSocket | null = null;
+
+/** The agent session this server serves, when configured; see session-id.ts. */
+let sessionIdOf: (() => Promise<string | undefined>) | null = null;
+let persistQueued = false;
+let persistChain: Promise<void> = Promise.resolve();
+
+/**
+ * Keep what this session holds in tmux (see grant-store.ts), so a server
+ * started for the same session after this one is killed picks it up again.
+ * Only with a configured session id. Coalesced: a grant and its context are
+ * set in the same tick.
+ */
+function persistGrants(): void {
+  if (!humanAssigned || !sessionIdOf || persistQueued) return;
+  persistQueued = true;
+  setImmediate(() => {
+    persistQueued = false;
+    persistChain = persistChain.then(async () => {
+      const sessionId = await sessionIdOf!();
+      if (!sessionId) return;
+      const grants = listGrants().map(grant => ({ ...grantContext.get(grant.id), ...grant }));
+      await saveSessionGrants(sessionId, grants);
+    }).catch(error => logToClient('warning', `could not save grants: ${error}`));
+  });
+}
+
+/** Take back what an earlier server of this same agent session was handed. */
+async function restoreGrants(): Promise<void> {
+  const sessionId = await sessionIdOf?.().catch(() => undefined);
+  if (!sessionId) return;
+  // Stored on the tmux server itself, so whatever is found was made on this one.
+  const stored = await loadSessionGrants(sessionId);
+  if (stored.length === 0) return;
+  let current: string;
+  try {
+    current = await tmux.tmuxServerFingerprint();
+  } catch {
+    return;
+  }
+  const panes = await tmux.listAllPanes();
+  const windowIds = await tmux.listAllWindowIds();
+  const restored: string[] = [];
+  for (const grant of restorableGrants(stored, new Set(panes.map(pane => pane.paneId)), new Set(windowIds))) {
+    if (grant.kind === 'pane' && isExcludedPane(grant.id)) continue;
+    const { label, reason, tag, shell, ...record } = grant;
+    addGrant(record, current);
+    grantContext.set(grant.id, { label: label ?? grant.id, reason: reason ?? '', ...(tag ? { tag } : {}), ...(shell ? { shell } : {}) });
+    restored.push(grant.id);
+  }
+  if (restored.length > 0) {
+    logToClient('info', `restored ${restored.join(', ')}, handed to this session before the server restarted`);
+    agentSocket?.reportGrants();
+    try { server.sendResourceListChanged(); } catch { /* ignore */ }
+  }
+  // Rewrite: what no longer exists should not be tried again.
+  persistGrants();
+}
 const REQUEST_EXPIRY_MS = 30 * 60 * 1000;
 const DEFAULT_REQUEST_TIMEOUT_SECONDS = 30;
 // Channel teardown functions per request id, run once the request settles.
 const requestCleanups = new Map<string, Array<() => void>>();
+
+// Active busy-lease watchers for tracked commands that remain running after
+// their MCP tool returns (async commands, early content matches, unkilled timeouts).
+const commandLeases = new Map<string, { paneId: string; stop: () => void }>();
+
+function releaseTrackedCommandLeasesForPane(paneId: string): void {
+  for (const [id, entry] of [...commandLeases]) {
+    if (entry.paneId === paneId) {
+      commandLeases.delete(id);
+      entry.stop();
+    }
+  }
+}
+
+function watchCommandLease(commandId: string, paneId: string, release: () => void): void {
+  let done = false;
+  let checking = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    clearInterval(timer);
+    commandLeases.delete(commandId);
+    release();
+  };
+  const timer = setInterval(() => {
+    if (done || checking) return;
+    checking = true;
+    void tmux.checkCommandStatus(commandId).then(cmd => {
+      if (!cmd || cmd.status !== 'pending' || cmd.startMissing) finish();
+    }).catch(() => {
+      // Pane closed or tmux unreachable: never leave a lease stuck.
+      finish();
+    }).finally(() => {
+      checking = false;
+    });
+  }, 500);
+  timer.unref?.();
+  commandLeases.set(commandId, { paneId, stop: finish });
+}
+
+function toolErrorText(prefix: string, error: unknown): string {
+  return error instanceof PaneBusyError ? error.message : `${prefix}: ${error}`;
+}
 
 function logToClient(level: 'info' | 'warning', message: string): void {
   void server.server.sendLoggingMessage({ level, data: `[human-assigned] ${message}` }).catch(() => { /* ignore */ });
@@ -180,10 +306,21 @@ async function notifyAttachedClients(request: PaneRequest): Promise<void> {
  */
 async function answerFromDispatch(
   id: string,
-  answer: { target: string } | { deny: true; reason?: string }
+  answer: { target: string; shell?: string; sharedWith?: string[] } | { deny: true; reason?: string }
 ): Promise<{ ok: true; target: string } | { ok: false; error: string }> {
+  let shell: ReturnType<typeof parseShellMode> = null;
+  if ('target' in answer && answer.shell !== undefined) {
+    shell = parseShellMode(answer.shell);
+    if (!shell) return { ok: false, error: `unknown shell '${answer.shell}'; use one of ${SHELL_MODES.join(', ')}` };
+  }
   const accepted = await answerRequest(id, 'target' in answer
-    ? { status: 'granted', target: answer.target, via: 'ui' }
+    ? {
+        status: 'granted',
+        target: answer.target,
+        via: 'ui',
+        ...(shell ? { shell } : {}),
+        ...(answer.sharedWith && answer.sharedWith.length > 0 ? { sharedWith: answer.sharedWith } : {}),
+      }
     : { status: 'denied', reason: answer.reason, via: 'ui' });
 
   if (accepted) {
@@ -414,12 +551,15 @@ server.tool(
       let panes = await tmux.listPanes(windowId);
       // Mark the agent's own pane so agents know it exists (e.g. for splitting),
       // even though they cannot interact with its content (capture, execute, etc.).
-      const result = panes.map(p => {
+      // Which shell each pane runs, as far as is known without typing into it,
+      // so commands can be written for it from the start. null: unknown yet.
+      const result = await Promise.all(panes.map(async p => {
         if (isExcludedPane(p.id)) {
           return { ...p, self: true };
         }
-        return p;
-      });
+        const shell = await peekPaneShell(p.id);
+        return { ...p, shell: shell ? shellName(shell.dialect) : null };
+      }));
       return {
         content: [{
           type: "text",
@@ -639,8 +779,12 @@ server.tool(
       if (isExcludedPane(paneId)) {
         return { content: [{ type: "text", text: `Access denied: pane ${paneId} is the agent's own pane and cannot be interacted with.` }], isError: true };
       }
-      await assertInScope(paneId, 'pane');
-      await tmux.renamePane(paneId, name);
+      const release = await acquirePaneAccess(paneId, 'rename-pane');
+      try {
+        await tmux.renamePane(paneId, name);
+      } finally {
+        release();
+      }
       return {
         content: [{
           type: "text",
@@ -651,7 +795,7 @@ server.tool(
       return {
         content: [{
           type: "text",
-          text: `Error renaming pane: ${error}`
+          text: toolErrorText('Error renaming pane', error)
         }],
         isError: true
       };
@@ -671,8 +815,13 @@ server.tool(
       if (isExcludedPane(paneId)) {
         return { content: [{ type: "text", text: `Access denied: pane ${paneId} is the agent's own pane and cannot be interacted with.` }], isError: true };
       }
-      await assertInScope(paneId, 'pane');
-      await tmux.killPane(paneId);
+      const release = await acquirePaneAccess(paneId, 'kill-pane');
+      try {
+        releaseTrackedCommandLeasesForPane(paneId);
+        await tmux.killPane(paneId);
+      } finally {
+        release();
+      }
       return {
         content: [{
           type: "text",
@@ -683,7 +832,7 @@ server.tool(
       return {
         content: [{
           type: "text",
-          text: `Error killing pane: ${error}`
+          text: toolErrorText('Error killing pane', error)
         }],
         isError: true
       };
@@ -944,6 +1093,40 @@ server.tool(
   }
 );
 
+/**
+ * What a freshly granted target runs. The human's own answer wins: storing it
+ * as @mcp_shell happens in the background and may not have landed yet. A
+ * window gets a line per pane.
+ */
+async function grantedShellNote(answer: Answer, kind: 'pane' | 'window'): Promise<string> {
+  if (answer.status !== 'granted') return '';
+  const named = answer.shell ? dialectForMode(answer.shell) : null;
+  if (kind === 'pane') {
+    return shellNote(named ? { dialect: named, source: 'pane option @mcp_shell' } : await peekPaneShell(answer.target));
+  }
+  try {
+    const panes = await tmux.listPanes(answer.target);
+    const lines = await Promise.all(panes.map(async pane =>
+      `${pane.id}: ${shellNote(named ? { dialect: named, source: 'pane option @mcp_shell' } : await peekPaneShell(pane.id))}`));
+    return lines.join('\n');
+  } catch {
+    return shellNote(null);
+  }
+}
+
+/**
+ * Whether this target is usable right now: granted, on this tmux server, and
+ * not taken back in dispatch. Any doubt means no, so a real request goes out.
+ */
+async function alreadyHeld(target: string, kind: 'pane' | 'window'): Promise<boolean> {
+  try {
+    await assertInScope(target, kind);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Request a pane from a human - Tool (only in --human-assigned mode)
 if (humanAssigned) {
   server.tool(
@@ -977,6 +1160,19 @@ if (humanAssigned) {
           request = existing;
         } else {
           const requestKind = kind ?? 'pane';
+          // Someone reading an id off their screen types the number; accept
+          // that from an agent too rather than refusing a useful hint.
+          const suggested = suggest
+            ? (/^\d+$/.test(suggest) ? `${requestKind === 'window' ? '@' : '%'}${suggest}` : suggest)
+            : undefined;
+          // Asking for what is already ours must not bother a human again.
+          if (suggested && await alreadyHeld(suggested, requestKind)) {
+            const noun = requestKind === 'pane' ? 'Pane' : 'Window';
+            const held: Answer = { status: 'granted', target: suggested, via: 'already held' };
+            return {
+              content: [{ type: "text", text: `Status: granted\n${noun}: ${suggested}\nAssigned via: already held\nYou already hold this ${requestKind}; no request was sent. Use it directly.\n${await grantedShellNote(held, requestKind)}` }],
+            };
+          }
           const candidates = await buildCandidates(requestKind);
           if (candidates.length === 0) {
             return {
@@ -984,11 +1180,6 @@ if (humanAssigned) {
               isError: true,
             };
           }
-          // Someone reading an id off their screen types the number; accept
-          // that from an agent too rather than refusing a useful hint.
-          const suggested = suggest
-            ? (/^\d+$/.test(suggest) ? `${requestKind === 'window' ? '@' : '%'}${suggest}` : suggest)
-            : undefined;
           request = createRequest(reason, requestKind, candidates, suggested);
           await writeRequestFile(requestsDir, request);
           void notifyAttachedClients(request);
@@ -1030,8 +1221,11 @@ if (humanAssigned) {
         }
         const label = request.candidates.find(c => c.id === answer.target)?.label ?? answer.target;
         const noun = request.kind === 'pane' ? 'Pane' : 'Window';
+        const sharedWarning = answer.sharedWith && answer.sharedWith.length > 0
+          ? `\nWarning: double assignment — this ${request.kind} is also assigned to ${answer.sharedWith.join(', ')}. Commands will return a busy error while another agent is actively using it.`
+          : '';
         return {
-          content: [{ type: "text", text: `Status: granted\n${noun}: ${answer.target}\nAssigned via: ${answer.via}\nDetails: ${label}\nYou may now use this ${request.kind}. Everything else remains off limits.` }],
+          content: [{ type: "text", text: `Status: granted\n${noun}: ${answer.target}\nAssigned via: ${answer.via}\nDetails: ${label}\n${await grantedShellNote(answer, request.kind)}${sharedWarning}\nYou may now use this ${request.kind}. Everything else remains off limits.` }],
         };
       } catch (error) {
         return { content: [{ type: "text", text: `Error requesting a pane: ${error}` }], isError: true };
@@ -1079,49 +1273,62 @@ const moveWindowTool = server.tool(
 // Execute command in pane (fire-and-forget async) - Tool
 server.tool(
   "execute-command-async",
-  "Fire-and-forget: send a command to a tmux pane and return a commandId immediately. Use `get-command-result` to poll for completion and output. When waiting for output from a command you launch, use `execute-command-wait-for-content` instead. For interactive applications (REPLs, editors), use `rawMode=true`. IMPORTANT: When `rawMode=false` (default), avoid heredoc syntax (cat << EOF) and other multi-line constructs as they conflict with command wrapping. For file writing, prefer: printf 'content\\n' > file, echo statements, or write to temp files instead. If you want to block until the command finishes, use `execute-command-kill-after` or `execute-command-wait-for-exit` instead. To detect that this command finished or to read its output, poll `get-command-result` (or use the blocking tools above) — do NOT use `wait-for-pane-content` for that, since it can miss output that already printed for fast commands.",
+  "Fire-and-forget: send a command to a tmux pane and return a commandId immediately. Use `get-command-result` to poll for completion and output. When waiting for output from a command you launch, use `execute-command-wait-for-content` instead. For interactive applications (REPLs, editors), use `rawMode=true`. IMPORTANT: When `rawMode=false` (default), avoid heredoc syntax (cat << EOF) and other multi-line constructs as they conflict with command wrapping. For file writing, prefer: printf 'content\\n' > file, echo statements, or write to temp files instead. If you want to block until the command finishes, use `execute-command-kill-after` or `execute-command-wait-for-exit` instead. To detect that this command finished or to read its output, poll `get-command-result` (or use the blocking tools above) — do NOT use `wait-for-pane-content` for that, since it can miss output that already printed for fast commands. SHELLS: the server works out per pane whether it runs a POSIX shell (macOS/Linux, wrapped in `sh -c`) or Windows (wrapped in `powershell -EncodedCommand`, so write the command in PowerShell, even when the pane shows cmd). `list-panes` shows each pane's `shell` (posix, windows, pwsh, or null while unknown) and every result starts with a `Shell:` line, so check it before writing the command. If it cannot tell, the call fails and asks you to pass `shell`; ask the user rather than guessing.",
   {
     paneId: z.string().describe("ID of the tmux pane"),
     command: z.string().describe("Command to execute"),
     rawMode: z.boolean().optional().describe("Execute command without wrapper markers for REPL/interactive compatibility. Disables get-command-result status tracking. Use capture-pane after execution to verify command outcome."),
     noEnter: z.boolean().optional().describe("Send keystrokes without pressing Enter. For TUI navigation in apps like btop, vim, less. Supports special keys (Up, Down, Escape, Tab, etc.), modifier key sequences (C-c, C-z, C-d, M-a, etc.), and strings (sent char-by-char for proper filtering). Automatically applies rawMode. Use capture-pane after to see results."),
-    suppressHistory: z.boolean().optional().describe("Prepend a single space to the command line so shells with ignorespace/HIST_IGNORE_SPACE (bash/zsh) skip adding it to history. Default: true. Set to false to allow the command to appear in shell history. No effect when rawMode/noEnter are set.")
+    suppressHistory: z.boolean().optional().describe("Prepend a single space to the command line so shells with ignorespace/HIST_IGNORE_SPACE (bash/zsh) skip adding it to history. Default: true. Set to false to allow the command to appear in shell history. No effect when rawMode/noEnter are set."),
+    shell: shellArg,
   },
-  async ({ paneId, command, rawMode, noEnter, suppressHistory }) => {
+  async ({ paneId, command, rawMode, noEnter, suppressHistory, shell }) => {
     try {
       if (isExcludedPane(paneId)) {
         return { content: [{ type: "text", text: `Access denied: pane ${paneId} is the agent's own pane and cannot be interacted with.` }], isError: true };
       }
-      await assertInScope(paneId, 'pane');
-      const effectiveRawMode = noEnter || rawMode;
-      const commandId = await tmux.executeCommand(paneId, command, {
-        rawMode: effectiveRawMode,
-        noEnter,
-        suppressHistory,
-      });
+      const release = await acquirePaneAccess(paneId, 'execute-command-async');
+      let handedOff = false;
+      try {
+        const effectiveRawMode = noEnter || rawMode;
+        const sh = effectiveRawMode ? null : await shellOptions(paneId, shell);
+        if (!effectiveRawMode) releaseTrackedCommandLeasesForPane(paneId);
+        const commandId = await tmux.executeCommand(paneId, command, {
+          rawMode: effectiveRawMode,
+          noEnter,
+          suppressHistory,
+          ...(sh ?? {}),
+        });
+        if (!effectiveRawMode) {
+          watchCommandLease(commandId, paneId, release);
+          handedOff = true;
+        }
 
-      if (effectiveRawMode) {
-        const modeText = noEnter ? "Keys sent without Enter" : "Interactive command started (rawMode)";
+        if (effectiveRawMode) {
+          const modeText = noEnter ? "Keys sent without Enter" : "Interactive command started (rawMode)";
+          return {
+            content: [{
+              type: "text",
+              text: `${modeText}.\n\nStatus tracking is disabled.\nUse 'capture-pane' with paneId '${paneId}' to verify the command outcome.\n\nCommand ID: ${commandId}`
+            }]
+          };
+        }
+
+        const resourceUri = `tmux://command/${commandId}/result`;
         return {
           content: [{
             type: "text",
-            text: `${modeText}.\n\nStatus tracking is disabled.\nUse 'capture-pane' with paneId '${paneId}' to verify the command outcome.\n\nCommand ID: ${commandId}`
+            text: `Command execution started.\n${noteFor(sh!)}\n\nCommand ID: ${commandId}\nPoll with 'get-command-result', or subscribe to resource: ${resourceUri}\n\nStatus will change from 'pending' to 'completed' or 'error' when finished.`
           }]
         };
+      } finally {
+        if (!handedOff) release();
       }
-
-      const resourceUri = `tmux://command/${commandId}/result`;
-      return {
-        content: [{
-          type: "text",
-          text: `Command execution started.\n\nCommand ID: ${commandId}\nPoll with 'get-command-result', or subscribe to resource: ${resourceUri}\n\nStatus will change from 'pending' to 'completed' or 'error' when finished.`
-        }]
-      };
     } catch (error) {
       return {
         content: [{
           type: "text",
-          text: `Error executing command: ${error}`
+          text: toolErrorText('Error executing command', error)
         }],
         isError: true
       };
@@ -1129,9 +1336,10 @@ server.tool(
   }
 );
 
-function formatCommandContentWaitResult(res: tmux.CommandContentWaitResult): string {
+function formatCommandContentWaitResult(res: tmux.CommandContentWaitResult, shell?: string): string {
   const lines = [
     `Status: ${res.status}`,
+    ...(shell ? [shell] : []),
     `Command status: ${res.commandStatus}`,
     `Exit code: ${res.exitCode === null ? 'n/a' : res.exitCode}`,
     `Command ID: ${res.commandId}`,
@@ -1159,6 +1367,7 @@ server.tool(
     timeoutSeconds: z.number().positive().describe("Maximum seconds to wait for a match or command exit"),
     pollIntervalMs: z.number().positive().optional().describe("How often to check command output. Default: 500"),
     suppressHistory: z.boolean().optional().describe("Prepend space so shells with ignorespace/HIST_IGNORE_SPACE (bash/zsh) skip adding the line to history. Default: true."),
+    shell: shellArg,
   },
   async (args, extra) => {
     try {
@@ -1172,27 +1381,40 @@ server.tool(
           return { content: [{ type: "text", text: cap.message }], isError: true };
         }
       }
-      await assertInScope(args.paneId, 'pane');
-      const result = await tmux.executeCommandWaitForContent(args.paneId, args.command, args.text, {
-        regex: args.regex,
-        timeoutSeconds: args.timeoutSeconds,
-        pollIntervalMs: args.pollIntervalMs,
-        suppressHistory: args.suppressHistory,
-        progress,
-      });
-      return {
-        content: [{ type: "text", text: formatCommandContentWaitResult(result) }],
-        isError: result.status !== 'matched',
-      };
+      const release = await acquirePaneAccess(args.paneId, 'execute-command-wait-for-content');
+      let handedOff = false;
+      try {
+        const sh = await shellOptions(args.paneId, args.shell);
+        releaseTrackedCommandLeasesForPane(args.paneId);
+        const result = await tmux.executeCommandWaitForContent(args.paneId, args.command, args.text, {
+          regex: args.regex,
+          timeoutSeconds: args.timeoutSeconds,
+          pollIntervalMs: args.pollIntervalMs,
+          suppressHistory: args.suppressHistory,
+          progress,
+          ...sh,
+        });
+        if (result.commandStatus === 'pending') {
+          watchCommandLease(result.commandId, args.paneId, release);
+          handedOff = true;
+        }
+        return {
+          content: [{ type: "text", text: formatCommandContentWaitResult(result, noteFor(sh)) }],
+          isError: result.status !== 'matched',
+        };
+      } finally {
+        if (!handedOff) release();
+      }
     } catch (error) {
-      return { content: [{ type: "text", text: `Error executing command: ${error}` }], isError: true };
+      return { content: [{ type: "text", text: toolErrorText('Error executing command', error) }], isError: true };
     }
   }
 );
 
-function formatBlockingResult(res: tmux.BlockingResult): string {
+function formatBlockingResult(res: tmux.BlockingResult, shell?: string): string {
   const lines = [
     `Status: ${res.status}`,
+    ...(shell ? [shell] : []),
     `Exit code: ${res.exitCode === null ? 'n/a' : res.exitCode}`,
     `Command ID: ${res.commandId}`,
     '',
@@ -1210,7 +1432,7 @@ function formatBlockingResult(res: tmux.BlockingResult): string {
 // Execute command, block with timeout, kill on timeout - Tool
 server.tool(
   "execute-command-kill-after",
-  `Execute a command and block until it completes OR the timeout elapses. NOTE: ${clientTimeoutPhrase()}. This server enforces a hard cap on \`timeoutSeconds\` (${maxSecondsPhrase()}); requests above the cap are rejected so the client cannot abort mid-flight. For long-running work, prefer \`execute-command-async\` + \`get-command-result\`. The command runs inside \`sh -c\` (POSIX, shell-agnostic) and inline-probes for GNU \`timeout\`/\`gtimeout\` on the target host; when present, the kernel handles the kill (exit code 124 or 137). When absent, falls back to Ctrl-C sequences and verifies the kill via pane_current_command. Returns one of: 'completed', 'error', 'timed_out' (if interruptOnTimeout=false), 'timed_out_interrupted' (kill confirmed), or 'timed_out_still_running' (command resisted the interrupt). Does not support rawMode/noEnter.\n\n${progressTokenNote()}`,
+  `Execute a command and block until it completes OR the timeout elapses. NOTE: ${clientTimeoutPhrase()}. This server enforces a hard cap on \`timeoutSeconds\` (${maxSecondsPhrase()}); requests above the cap are rejected so the client cannot abort mid-flight. For long-running work, prefer \`execute-command-async\` + \`get-command-result\`. On macOS/Linux panes the command runs inside \`sh -c\` (POSIX, shell-agnostic) and inline-probes for GNU \`timeout\`/\`gtimeout\` on the target host; when present, the kernel handles the kill (exit code 124 or 137). When absent, and always on Windows panes (where the command is PowerShell, run via \`powershell -EncodedCommand\`), falls back to Ctrl-C sequences and verifies the kill via pane_current_command. Returns one of: 'completed', 'error', 'timed_out' (if interruptOnTimeout=false), 'timed_out_interrupted' (kill confirmed), or 'timed_out_still_running' (command resisted the interrupt). Does not support rawMode/noEnter.\n\n${progressTokenNote()}`,
   {
     paneId: z.string().describe("ID of the tmux pane"),
     command: z.string().describe("Command to execute"),
@@ -1221,6 +1443,7 @@ server.tool(
     interruptIntervalMs: z.number().nonnegative().optional().describe("Delay between Ctrl-C's. Default: 200"),
     postInterruptWaitMs: z.number().nonnegative().optional().describe("Wait time after last Ctrl-C before capturing final output and checking kill. Default: 500"),
     suppressHistory: z.boolean().optional().describe("Prepend a single space so shells with ignorespace/HIST_IGNORE_SPACE (bash/zsh) skip adding the line to history. Default: true."),
+    shell: shellArg,
   },
   async (args, extra) => {
     try {
@@ -1234,20 +1457,32 @@ server.tool(
           return { content: [{ type: "text", text: cap.message }], isError: true };
         }
       }
-      await assertInScope(args.paneId, 'pane');
-      const result = await tmux.runBlocking(args.paneId, args.command, {
-        timeoutSeconds: args.timeoutSeconds,
-        pollIntervalMs: args.pollIntervalMs,
-        interruptOnTimeout: args.interruptOnTimeout,
-        interruptCount: args.interruptCount,
-        interruptIntervalMs: args.interruptIntervalMs,
-        postInterruptWaitMs: args.postInterruptWaitMs,
-        suppressHistory: args.suppressHistory,
-        progress,
-      });
-      return { content: [{ type: "text", text: formatBlockingResult(result) }] };
+      const release = await acquirePaneAccess(args.paneId, 'execute-command-kill-after');
+      let handedOff = false;
+      try {
+        const sh = await shellOptions(args.paneId, args.shell);
+        releaseTrackedCommandLeasesForPane(args.paneId);
+        const result = await tmux.runBlocking(args.paneId, args.command, {
+          timeoutSeconds: args.timeoutSeconds,
+          pollIntervalMs: args.pollIntervalMs,
+          interruptOnTimeout: args.interruptOnTimeout,
+          interruptCount: args.interruptCount,
+          interruptIntervalMs: args.interruptIntervalMs,
+          postInterruptWaitMs: args.postInterruptWaitMs,
+          suppressHistory: args.suppressHistory,
+          progress,
+          ...sh,
+        });
+        if (result.status === 'timed_out' || result.status === 'timed_out_still_running') {
+          watchCommandLease(result.commandId, args.paneId, release);
+          handedOff = true;
+        }
+        return { content: [{ type: "text", text: formatBlockingResult(result, noteFor(sh)) }] };
+      } finally {
+        if (!handedOff) release();
+      }
     } catch (error) {
-      return { content: [{ type: "text", text: `Error executing command: ${error}` }], isError: true };
+      return { content: [{ type: "text", text: toolErrorText('Error executing command', error) }], isError: true };
     }
   }
 );
@@ -1261,18 +1496,25 @@ server.tool(
     command: z.string().describe("Command to execute"),
     pollIntervalMs: z.number().positive().optional().describe("How often to check for completion. Default: 500"),
     suppressHistory: z.boolean().optional().describe("Prepend a single space so shells with ignorespace/HIST_IGNORE_SPACE (bash/zsh) skip adding the line to history. Default: true."),
+    shell: shellArg,
   },
-  async ({ paneId, command, pollIntervalMs, suppressHistory }, extra) => {
+  async ({ paneId, command, pollIntervalMs, suppressHistory, shell }, extra) => {
     try {
       if (isExcludedPane(paneId)) {
         return { content: [{ type: "text", text: `Access denied: pane ${paneId} is the agent's own pane and cannot be interacted with.` }], isError: true };
       }
-      await assertInScope(paneId, 'pane');
-      const progress = createProgressEmitter(extra, "execute-command-wait-for-exit");
-      const result = await tmux.runBlocking(paneId, command, { pollIntervalMs, suppressHistory, progress });
-      return { content: [{ type: "text", text: formatBlockingResult(result) }] };
+      const release = await acquirePaneAccess(paneId, 'execute-command-wait-for-exit');
+      try {
+        const progress = createProgressEmitter(extra, "execute-command-wait-for-exit");
+        const sh = await shellOptions(paneId, shell);
+        releaseTrackedCommandLeasesForPane(paneId);
+        const result = await tmux.runBlocking(paneId, command, { pollIntervalMs, suppressHistory, progress, ...sh });
+        return { content: [{ type: "text", text: formatBlockingResult(result, noteFor(sh)) }] };
+      } finally {
+        release();
+      }
     } catch (error) {
-      return { content: [{ type: "text", text: `Error executing command: ${error}` }], isError: true };
+      return { content: [{ type: "text", text: toolErrorText('Error executing command', error) }], isError: true };
     }
   }
 );
@@ -1300,15 +1542,16 @@ server.tool(
       }
 
       // Format the response based on command status
+      const shellLine = commandShellLine(command);
       let resultText;
       if (command.status === 'pending') {
         if (command.result) {
-          resultText = `Status: ${command.status}\nCommand: ${command.command}\n\n--- Message ---\n${command.result}`;
+          resultText = `Status: ${command.status}${shellLine}\nCommand: ${command.command}\n\n--- Message ---\n${command.result}`;
         } else {
-          resultText = `Command still executing...\nStarted: ${command.startTime.toISOString()}\nCommand: ${command.command}`;
+          resultText = `Command still executing...${shellLine}\nStarted: ${command.startTime.toISOString()}\nCommand: ${command.command}`;
         }
       } else {
-        resultText = `Status: ${command.status}\nExit code: ${command.exitCode}\nCommand: ${command.command}\n\n--- Output ---\n${command.result}`;
+        resultText = `Status: ${command.status}${shellLine}\nExit code: ${command.exitCode}\nCommand: ${command.command}\n\n--- Output ---\n${command.result}`;
       }
 
       return {
@@ -1342,19 +1585,23 @@ server.tool(
       if (isExcludedPane(paneId)) {
         return { content: [{ type: "text", text: `Access denied: pane ${paneId} is the agent's own pane and cannot be interacted with.` }], isError: true };
       }
-      await assertInScope(paneId, 'pane');
-      const output = await tmux.captureLastOutput(paneId, n ?? 1);
-      return {
-        content: [{
-          type: "text",
-          text: output || "No output captured"
-        }]
-      };
+      const release = await acquirePaneAccess(paneId, 'capture-last-output');
+      try {
+        const output = await tmux.captureLastOutput(paneId, n ?? 1);
+        return {
+          content: [{
+            type: "text",
+            text: output || "No output captured"
+          }]
+        };
+      } finally {
+        release();
+      }
     } catch (error) {
       return {
         content: [{
           type: "text",
-          text: `Error capturing last output: ${error}`
+          text: toolErrorText('Error capturing last output', error)
         }],
         isError: true
       };
@@ -1375,19 +1622,23 @@ server.tool(
       if (isExcludedPane(paneId)) {
         return { content: [{ type: "text", text: `Access denied: pane ${paneId} is the agent's own pane and cannot be interacted with.` }], isError: true };
       }
-      await assertInScope(paneId, 'pane');
-      const command = await tmux.captureLastCommand(paneId, n ?? 1);
-      return {
-        content: [{
-          type: "text",
-          text: command || "No command captured"
-        }]
-      };
+      const release = await acquirePaneAccess(paneId, 'capture-last-command');
+      try {
+        const command = await tmux.captureLastCommand(paneId, n ?? 1);
+        return {
+          content: [{
+            type: "text",
+            text: command || "No command captured"
+          }]
+        };
+      } finally {
+        release();
+      }
     } catch (error) {
       return {
         content: [{
           type: "text",
-          text: `Error capturing last command: ${error}`
+          text: toolErrorText('Error capturing last command', error)
         }],
         isError: true
       };
@@ -1562,17 +1813,18 @@ server.resource(
       }
 
       // Format the response based on command status
+      const shellLine = commandShellLine(command);
       let resultText;
       if (command.status === 'pending') {
         // For rawMode commands, we set a result message while status remains 'pending'
         // since we can't track their actual completion
         if (command.result) {
-          resultText = `Status: ${command.status}\nCommand: ${command.command}\n\n--- Message ---\n${command.result}`;
+          resultText = `Status: ${command.status}${shellLine}\nCommand: ${command.command}\n\n--- Message ---\n${command.result}`;
         } else {
-          resultText = `Command still executing...\nStarted: ${command.startTime.toISOString()}\nCommand: ${command.command}`;
+          resultText = `Command still executing...${shellLine}\nStarted: ${command.startTime.toISOString()}\nCommand: ${command.command}`;
         }
       } else {
-        resultText = `Status: ${command.status}\nExit code: ${command.exitCode}\nCommand: ${command.command}\n\n--- Output ---\n${command.result}`;
+        resultText = `Status: ${command.status}${shellLine}\nExit code: ${command.exitCode}\nCommand: ${command.command}\n\n--- Output ---\n${command.result}`;
       }
 
       return {
@@ -1601,29 +1853,36 @@ server.tool(
     destinationPath: z.string().describe("Path where the file will be written in the pane"),
     sourcePath: z.string().optional().describe("Local file path on the MCP host. Either sourcePath or content must be provided."),
     content: z.string().optional().describe("Inline text content to upload. Either sourcePath or content must be provided."),
-    permissions: z.string().optional().describe("chmod permissions to set, e.g. '755' for executable scripts"),
+    permissions: z.string().optional().describe("chmod permissions to set, e.g. '755' for executable scripts. Not supported on Windows panes."),
     suppressHistory: z.boolean().optional().describe("Prepend space to avoid shell history. Default: true."),
+    shell: shellArg,
   },
   async (args) => {
     try {
       if (isExcludedPane(args.paneId)) {
         return { content: [{ type: "text", text: `Access denied: pane ${args.paneId} is the agent's own pane and cannot be interacted with.` }], isError: true };
       }
-      await assertInScope(args.paneId, 'pane');
-      const result = await tmux.uploadFile({
-        paneId: args.paneId,
-        destinationPath: args.destinationPath,
-        sourcePath: args.sourcePath,
-        content: args.content,
-        permissions: args.permissions,
-        suppressHistory: args.suppressHistory,
-      });
-      return {
-        content: [{ type: "text", text: `Status: ${result.status}\n${result.message}\nBytes transferred: ${result.bytesTransferred}` }],
-        isError: result.status === 'error',
-      };
+      const release = await acquirePaneAccess(args.paneId, 'file-upload');
+      try {
+        releaseTrackedCommandLeasesForPane(args.paneId);
+        const result = await tmux.uploadFile({
+          paneId: args.paneId,
+          destinationPath: args.destinationPath,
+          sourcePath: args.sourcePath,
+          content: args.content,
+          permissions: args.permissions,
+          suppressHistory: args.suppressHistory,
+          ...await shellOptions(args.paneId, args.shell),
+        });
+        return {
+          content: [{ type: "text", text: `Status: ${result.status}\n${result.message}\nBytes transferred: ${result.bytesTransferred}` }],
+          isError: result.status === 'error',
+        };
+      } finally {
+        release();
+      }
     } catch (error) {
-      return { content: [{ type: "text", text: `Error uploading file: ${error}` }], isError: true };
+      return { content: [{ type: "text", text: toolErrorText('Error uploading file', error) }], isError: true };
     }
   }
 );
@@ -1637,29 +1896,36 @@ server.tool(
     sourcePath: z.string().describe("Path of the file in the pane"),
     destinationPath: z.string().optional().describe("Local path to write the file to. If omitted, content is returned as text."),
     suppressHistory: z.boolean().optional().describe("Prepend space to avoid shell history. Default: true."),
+    shell: shellArg,
   },
   async (args) => {
     try {
       if (isExcludedPane(args.paneId)) {
         return { content: [{ type: "text", text: `Access denied: pane ${args.paneId} is the agent's own pane and cannot be interacted with.` }], isError: true };
       }
-      await assertInScope(args.paneId, 'pane');
-      const result = await tmux.downloadFile({
-        paneId: args.paneId,
-        sourcePath: args.sourcePath,
-        destinationPath: args.destinationPath,
-        suppressHistory: args.suppressHistory,
-      });
-      if (result.status === 'error') {
-        return { content: [{ type: "text", text: `Status: error\n${result.message}` }], isError: true };
+      const release = await acquirePaneAccess(args.paneId, 'file-download');
+      try {
+        releaseTrackedCommandLeasesForPane(args.paneId);
+        const result = await tmux.downloadFile({
+          paneId: args.paneId,
+          sourcePath: args.sourcePath,
+          destinationPath: args.destinationPath,
+          suppressHistory: args.suppressHistory,
+          ...await shellOptions(args.paneId, args.shell),
+        });
+        if (result.status === 'error') {
+          return { content: [{ type: "text", text: `Status: error\n${result.message}` }], isError: true };
+        }
+        let text = `Status: completed\n${result.message}\nBytes transferred: ${result.bytesTransferred}`;
+        if (result.content !== undefined) {
+          text += `\n\n--- Content ---\n${result.content}`;
+        }
+        return { content: [{ type: "text", text }] };
+      } finally {
+        release();
       }
-      let text = `Status: completed\n${result.message}\nBytes transferred: ${result.bytesTransferred}`;
-      if (result.content !== undefined) {
-        text += `\n\n--- Content ---\n${result.content}`;
-      }
-      return { content: [{ type: "text", text }] };
     } catch (error) {
-      return { content: [{ type: "text", text: `Error downloading file: ${error}` }], isError: true };
+      return { content: [{ type: "text", text: toolErrorText('Error downloading file', error) }], isError: true };
     }
   }
 );
@@ -1865,9 +2131,17 @@ async function main() {
         'dispatch-url': { type: 'string' },
         'dispatch-token': { type: 'string' },
         'session-id': { type: 'string' },
-        'session-id-env': { type: 'string' }
+        'session-id-env': { type: 'string' },
+        'shell': { type: 'string' }
       }
     });
+
+    try {
+      initShellMode((values['shell'] as string | undefined) ?? process.env.TMUX_MCP_SHELL);
+    } catch (error: any) {
+      console.error(error.message);
+      process.exit(1);
+    }
 
     // Initialize scope mode (session/window resolved lazily on first tool use)
     const scopeValue = values['scope'] ?? process.env.TMUX_MCP_SCOPE ?? 'none';
@@ -1883,6 +2157,15 @@ async function main() {
     initHumanAssigned(humanAssigned);
     requestsDir = resolveRequestsDir(values['requests-dir'] as string | undefined);
     assignHookPath = (values['assign-hook'] as string | undefined) ?? process.env.TMUX_MCP_ASSIGN_HOOK;
+
+    // Who this server serves: shared by dispatch and by saving grants, so a
+    // restarted server of the same agent session gets its panes back.
+    sessionIdOf = sessionIdSource({
+      value: values['session-id'] as string | undefined,
+      envNames: values['session-id-env'] as string | undefined,
+      env: process.env,
+      log: logToClient,
+    });
 
     const dispatchUrl = (values['dispatch-url'] as string | undefined) ?? process.env.TMUX_MCP_DISPATCH_URL;
     if (humanAssigned && dispatchUrl) {
@@ -1900,12 +2183,7 @@ async function main() {
         // Known once the client has initialised, which is before any tool can
         // make this server dial dispatch.
         mcpClient: () => server.server.getClientVersion()?.name,
-        sessionId: sessionIdSource({
-          value: values['session-id'] as string | undefined,
-          envNames: values['session-id-env'] as string | undefined,
-          env: process.env,
-          log: logToClient,
-        }),
+        sessionId: sessionIdOf,
         onAnswer: answerFromDispatch,
         onRefresh: async id => {
           const request = getRequest(id);
@@ -1919,6 +2197,7 @@ async function main() {
           label: grantContext.get(grant.id)?.label ?? grant.id,
           reason: grantContext.get(grant.id)?.reason,
           ...(grantContext.get(grant.id)?.tag ? { tag: grantContext.get(grant.id)!.tag } : {}),
+          ...(grantContext.get(grant.id)?.shell ? { shell: grantContext.get(grant.id)!.shell } : {}),
           since: grant.since ?? 0,
         })),
         onRevoke: target => {
@@ -1932,8 +2211,10 @@ async function main() {
         },
         log: logToClient,
       });
-      // Ask dispatch right before an action, so a revocation lands at once.
+      // Ask dispatch right before an action, so a revocation lands at once,
+      // and acquire a busy lease before exclusive pane operations.
       setActionConfirmer(id => agentSocket!.confirm(id));
+      setPaneLocker((paneId, opts) => agentSocket!.acquire(paneId, opts));
     }
 
 
@@ -1958,6 +2239,12 @@ async function main() {
       }
     }
 
+    if (humanAssigned) {
+      // Restore before the first tool call is answered: scope checks wait for it.
+      setGrantsReady(restoreGrants());
+      onGrantsChanged(persistGrants);
+    }
+
     // Start the MCP server
     const transport = new StdioServerTransport();
     await server.connect(transport);
@@ -1978,10 +2265,32 @@ async function main() {
             windowId: answer.windowId,
             sessionId: answer.sessionId,
           }, answer.tmuxServer);
-          const tag = request.candidates.find(candidate => candidate.id === answer.target)?.tag;
-          const context = { label: describeTarget(answer.target, request), reason: request.reason, ...(tag ? { tag } : {}) };
+          const candidate = request.candidates.find(candidate => candidate.id === answer.target);
+          const tag = candidate?.tag;
+          // The human's word on the shell becomes the target's @mcp_shell, so
+          // it holds for every later command; 'detect' clears an old one.
+          if (answer.shell) {
+            void tmux.setShellOption(answer.target, request.kind, answer.shell === 'detect' ? null : answer.shell)
+              .catch(error => logToClient('warning', `could not record shell for ${answer.target}: ${error}`));
+          }
+          const shell = answer.shell && answer.shell !== 'detect' ? answer.shell : candidate?.shell;
+          const context = { label: describeTarget(answer.target, request), reason: request.reason, ...(tag ? { tag } : {}), ...(shell ? { shell } : {}) };
           grantContext.set(answer.target, context);
           logToClient('info', `assigned ${answer.target} via ${answer.via}`);
+          if (answer.sharedWith && answer.sharedWith.length > 0) {
+            logToClient('warning', `double assignment on ${answer.target}: also held by ${answer.sharedWith.join(', ')}`);
+          } else if (sessionIdOf) {
+            const target = answer.target;
+            void Promise.all([sessionIdOf().catch(() => undefined), listAllSessionGrants().catch(() => [])])
+              .then(([mine, all]) => {
+                const others = all
+                  .filter(entry => entry.sessionId !== mine && entry.grants.some(g => g.id === target))
+                  .map(entry => entry.sessionId);
+                if (others.length > 0) {
+                  logToClient('warning', `double assignment on ${target}: also assigned to session(s) ${others.join(', ')}`);
+                }
+              });
+          }
           try { server.sendResourceListChanged(); } catch { /* ignore */ }
           agentSocket?.reportGrants();
           if (context.label === answer.target) {
@@ -1989,6 +2298,7 @@ async function main() {
               if (!label || grantContext.get(answer.target) !== context) return;
               context.label = label;
               agentSocket?.reportGrants();
+              persistGrants();
             });
           }
         }
@@ -2012,6 +2322,8 @@ async function main() {
     // Wire resource-change notifications.
     // 1) Async command lifecycle: pending -> completed/error -> updated.
     tmux.onCommandStatusChange((commandId) => {
+      const lease = commandLeases.get(commandId);
+      if (lease) lease.stop();
       const uri = `tmux://command/${commandId}/result`;
       void server.server.sendResourceUpdated({ uri }).catch(() => { /* ignore */ });
     });
@@ -2053,6 +2365,8 @@ async function main() {
 
     const shutdown = () => {
       if (inventoryTimer) clearInterval(inventoryTimer);
+      for (const entry of [...commandLeases.values()]) entry.stop();
+      commandLeases.clear();
       try { watcher.stop(); } catch { /* ignore */ }
       try { agentSocket?.stop(); } catch { /* ignore */ }
     };

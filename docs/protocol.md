@@ -10,7 +10,7 @@ own types and agree at runtime through `PROTOCOL_VERSION`.
 
 ## Version
 
-`PROTOCOL_VERSION` is a string `"<major>.<minor>"`, currently **`1.9`**.
+`PROTOCOL_VERSION` is a string `"<major>.<minor>"`, currently **`1.11`**.
 
 - Equal majors connect. A higher minor on either side is fine: unknown
   message types and unknown fields are ignored.
@@ -41,7 +41,7 @@ First message on every connection. Dispatch answers `welcome` or `refuse`.
 ```json
 {
   "type": "hello",
-  "protocolVersion": "1.9",
+  "protocolVersion": "1.11",
   "agent": {
     "instanceId": "0f0d8f6c-6a1f-4a3e-9a02-2b0e2f9a1d77",
     "tmuxServer": "/private/tmp/tmux-501/default:16186:1788462695",
@@ -80,12 +80,15 @@ its MCP servers keeps its session, so dispatch may bind rules to it. Absent
 means the session is unknown: dispatch tells agents apart by `instanceId` and
 binds rules to `cwd`, as before.
 
-Whatever binds a rule, dispatch never lets one hand out a target that another
-live agent on the same tmux server already holds; it asks the human instead.
-An idle agent hangs up but still holds its panes, so an agent counts as live
-while connected or heard from in the last 90 seconds (a running MCP server
-dials in at least every 30). Servers with the same `sessionId` are one agent,
-restarted, and do not block each other.
+Whatever binds a rule, dispatch prefers a matching target nobody else holds
+yet. When no unheld candidate matches, a reusable rule or `@dispatch` tag may
+share a target already held by another live agent (1.11): dispatch attaches
+`sharedWith` on `answer` to warn about the double assignment, and coordinates
+exclusive command execution via `acquire`/`release` so concurrent agents see
+`busy`. An idle agent hangs up but still holds its panes, so an agent counts
+as live while connected or heard from in the last 90 seconds (a running MCP
+server dials in at least every 30). Servers with the same `sessionId` are one
+agent, restarted, and do not count as another holder.
 
 ### `request`
 
@@ -112,6 +115,11 @@ pane that exists when they answer, and the MCP server validates it then.
 
 `tag` (1.9, optional) is the candidate's `@dispatch` tmux option; see
 [Pane tags](#pane-tags-19). Absent when unset.
+
+`shell` and `shellGuess` (1.10, optional) say which system a candidate runs;
+see [Shells](#shells-110). `shell` is what a human set; `shellGuess` is what
+passive hints suggest and is only fit for prefilling a choice. At most one is
+present.
 
 `suggested` is an optional target the agent already has in mind, for instance
 because a human named it in the task. It is a hint shown next to the request:
@@ -159,7 +167,9 @@ whenever a grant is added or taken away. It is a full list, not a delta: the
 last one received is the truth, so a restarted dispatch relearns the state
 from the next report. `reason` is why the pane was asked for; it outlives the
 request, which is gone once answered. `tag` (1.9, optional) is the `@dispatch`
-tag the target carried when it was handed over.
+tag the target carried when it was handed over. `shell` (1.10, optional) is
+the shell named for it when it was handed over, or the `@mcp_shell` it already
+had.
 
 ```json
 {
@@ -185,6 +195,44 @@ own grant, so a slow or absent dispatch cannot block work.
 
 ```json
 { "type": "check", "id": "c-2f1a", "target": "%3" }
+```
+
+### `acquire` (1.11)
+
+Asked immediately before the server performs an exclusive/mutating action on a
+pane (executing a command, uploading/downloading a file, renaming or killing a
+pane, etc.). It combines the revocation check of `check` with an advisory busy
+lock across agents sharing the same pane on the same tmux server.
+
+```json
+{
+  "type": "acquire",
+  "id": "a-7f2c",
+  "target": "%3",
+  "leaseId": "l-9a3b",
+  "operation": "execute-command-wait-for-exit",
+  "grantTarget": "@2"
+}
+```
+
+`grantTarget` (optional) names the enclosing window grant when the pane was
+authorized through a window grant rather than a direct pane grant, so dispatch
+can check revocations on both.
+
+While an agent holds an active lease, it keeps its WebSocket open. If the
+socket closes (for example because the agent crashed or was stopped), dispatch
+releases every lease held by that connection immediately. If the same agent (or
+another server of the same `sessionId`) acquires a target it already holds,
+dispatch allows it (e.g. so an agent can send `C-c` to interrupt its own
+command).
+
+### `release` (1.11)
+
+Releases an earlier `acquire` lease once the operation finishes (or for async
+tracked commands, once the command exits).
+
+```json
+{ "type": "release", "target": "%3", "leaseId": "l-9a3b" }
 ```
 
 ### `tmux-gone` (1.8)
@@ -235,16 +283,40 @@ the tag (words are separated by spaces or commas) names that agent:
 The tag lives exactly as long as the pane it is on, which is the lifetime of
 the ids it would otherwise have to remember. Setting one needs access to the
 tmux server, which already means being able to type into the pane, so a tag
-grants nothing its author could not already do. The usual limits still hold:
-a candidate another live agent holds is never handed out again, and an agent
-that suggested a target only gets that one. Standing rules are tried first.
+grants nothing its author could not already do. Unheld matching candidates are
+preferred first; when only a held candidate matches, dispatch shares it with a
+`sharedWith` double-assignment warning (1.11). An agent that suggested a target
+still only gets that one. Standing rules are tried first.
+
+## Shells (1.10)
+
+The MCP server wraps commands differently for POSIX shells and Windows, and
+cannot always tell which a pane runs: over SSH tmux only sees `ssh`. The human
+who hands a pane over usually knows, so an answer may say:
+
+```json
+{ "type": "answer", "id": "r-8f3k2a1c", "target": "%3", "shell": "windows" }
+```
+
+`shell` is one of `detect`, `windows`, `macos`, `linux`, `pwsh` (`ask` is
+accepted but means nothing more than leaving it out). The server stores it as
+the target's `@mcp_shell` tmux option, so it holds for every later command;
+`detect` clears an earlier one. An unknown value rejects the answer with a
+`result` error and leaves the request open. A 1.9 server ignores the field and
+detects the shell itself.
+
+Candidates carry `shell` when the option is already set, else `shellGuess`
+when the server can tell without touching the pane: a Windows shell in the
+title (ConPTY puts the executable path there), or a local shell, which runs
+on the server's own machine (`macos` or `linux`). Building candidates never
+types anything into a pane.
 
 ## Messages: dispatch → server
 
 ### `welcome`
 
 ```json
-{ "type": "welcome", "protocolVersion": "1.9", "account": "frankhommers" }
+{ "type": "welcome", "protocolVersion": "1.11", "account": "frankhommers" }
 ```
 
 ### `refuse`
@@ -261,8 +333,16 @@ path.
 
 ```json
 { "type": "answer", "id": "r-8f3k2a1c", "target": "%3" }
+{ "type": "answer", "id": "r-8f3k2a1c", "target": "%3", "shell": "windows" }
+{ "type": "answer", "id": "r-8f3k2a1c", "target": "%3", "sharedWith": ["/Users/frank/Repos/other"] }
 { "type": "answer", "id": "r-8f3k2a1c", "deny": true, "reason": "not now" }
 ```
+
+`shell` (1.10, optional): see [Shells](#shells-110).
+
+`sharedWith` (1.11, optional): other live agents on the same tmux server that
+already hold this target, so the MCP server can warn the agent about the double
+assignment.
 
 ### `refresh`
 
@@ -289,6 +369,39 @@ and drop the grant.
 
 Dispatch remembers a revocation until the server confirms it is gone, so a
 revoke lands even when nothing was connected at the time.
+
+### `acquired` (1.11)
+
+The answer to an `acquire`.
+
+```json
+{ "type": "acquired", "id": "a-7f2c", "status": "granted" }
+{ "type": "acquired", "id": "a-7f2c", "status": "revoked" }
+{
+  "type": "acquired",
+  "id": "a-7f2c",
+  "status": "busy",
+  "busyBy": {
+    "host": "frank-mbp",
+    "cwd": "/Users/frank/Repos/app",
+    "mcpClient": "opencode",
+    "sessionId": "4a39f122-e5a7-427d-b110-17b28817a9f2",
+    "operation": "execute-command-wait-for-exit",
+    "since": 1737000000000
+  }
+}
+```
+
+- `granted`: not revoked and no other agent holds a lease on this target; the
+  lease is now active.
+- `revoked`: the human took this target back; the server drops the grant, just
+  like `verdict` with `allowed: false`.
+- `busy`: another live agent currently holds an active lease on this target.
+  The server does **not** drop its grant; it fails the tool call with a busy
+  error so the agent can wait and retry.
+
+When talking to a dispatch peer speaking `< 1.11`, the MCP server falls back to
+`check` / `verdict`.
 
 ## Inventory cleanup (1.6)
 

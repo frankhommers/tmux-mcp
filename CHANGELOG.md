@@ -1,5 +1,65 @@
 # Changelog
 
+## Unreleased
+
+### Shared panes with busy coordination and double-assignment warnings
+
+- Multiple agents connected through `tmux-dispatch` can now share the same tmux
+  pane safely. Before an exclusive/mutating pane operation (`execute-command-*`,
+  `file-upload`, `file-download`, `capture-last-*`, `rename-pane`, `kill-pane`),
+  the server acquires a busy lease via protocol 1.11 (`acquire` / `release`).
+  While one agent is busy on the pane (including while an async tracked command
+  is still running), other agents receive a `busy` error without losing their
+  grant, while read-only inspection (`capture-pane`, `wait-for-pane-content*`)
+  keeps working. Disconnecting or crashing releases the lease immediately.
+- Double assignments now surface warnings in `request-pane` (via `answer.sharedWith`),
+  in server warning logs, in `tmux-mcp requests` / `tmux-mcp grant`, and in the
+  `tmux-dispatch` web UI (both when approving requests, in auto-assign warning
+  toasts, and in the Agents overview). Reusable standing rules (such as "Keep
+  after restart") and `@dispatch` tags prefer unheld matching panes first, and
+  otherwise auto-assign a shared pane with a warning instead of blocking.
+
+### No request for a pane you already hold
+
+- `request-pane` whose `suggest` names a pane or window the agent already
+  holds (still on this tmux server, not taken back in dispatch) answers
+  `Status: granted` at once. No request reaches dispatch, the hook or the
+  requests directory, so nobody has to assign it again.
+
+### Assigned panes survive a server restart
+
+- With a session id configured, a human-assigned server keeps what its
+  session holds in a global tmux option (`@mcp_grants_<hash>`), and a new
+  server for the same session takes it back at startup. Pressing stop in T3
+  Code, which restarts the MCP server, no longer makes the agent ask for its
+  pane again. Works without dispatch; only targets that still exist return;
+  nothing is written to disk, and a new tmux server starts empty. Without a
+  session id nothing changes.
+
+### Windows panes
+
+- Tracked commands, `file-upload` and `file-download` now work in panes that
+  run cmd or PowerShell, typically an SSH session into Windows. There the
+  command is PowerShell, run through `powershell -NoProfile -EncodedCommand`,
+  which needs no quoting whether cmd, PowerShell or Git Bash reads the line.
+- Which wrapper a pane gets comes from the tool's new `shell` argument, the
+  pane's (or window's) `@mcp_shell` option, or the new
+  `--shell=detect|ask|windows|macos|linux|pwsh` (`TMUX_MCP_SHELL`). Detection,
+  the default, checks for a local shell, a Windows title, a Windows prompt and
+  finally types a one-line probe that sh, cmd and PowerShell answer
+  differently. When nothing settles it, the call fails and asks the agent to
+  ask you.
+- The agent learns the shell before its first command: `list-panes` has a
+  `shell` per pane, and `request-pane` and every command result carry a
+  `Shell:` line saying what to write. Found without typing into the pane.
+- A command whose start marker does not appear within 10 seconds is reported
+  as not started, with the pane's last lines, instead of hanging until its
+  timeout.
+- `tmux-mcp grant … --shell=windows`, and protocol 1.10's optional `shell` on
+  `answer`, name the shell while handing a pane over. Candidates carry the
+  `shell` already set, or a `shellGuess` from passive hints.
+- The README listed a `--shell-type` flag that did not exist; it is gone.
+
 ## 0.6.0 — 2026-11-06
 
 ### Tag a pane for an agent

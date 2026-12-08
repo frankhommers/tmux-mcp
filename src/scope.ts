@@ -1,5 +1,7 @@
 import { executeTmux, tmuxServerFingerprint } from "./tmux.js";
-import { isPaneGranted, isWindowGranted, isSessionGranted, isWindowVisible, bindGrantsToServer } from "./grants.js";
+import { isPaneGranted, isWindowGranted, isSessionGranted, isWindowVisible, bindGrantsToServer, grantTargetForPane } from "./grants.js";
+import type { AcquireResult } from "./agent-socket.js";
+import type { BusyHolder } from "./protocol.js";
 
 type ScopeMode = 'none' | 'session' | 'window';
 
@@ -20,6 +22,14 @@ let humanAssigned = false;
 
 export function initHumanAssigned(enabled: boolean): void {
   humanAssigned = enabled;
+}
+
+// Grants an earlier server of this agent session held are restored at
+// startup; until that settles, every check waits rather than refusing.
+let grantsReady: Promise<unknown> = Promise.resolve();
+
+export function setGrantsReady(ready: Promise<unknown>): void {
+  grantsReady = ready.catch(() => { /* restoring is best effort */ });
 }
 
 export function isHumanAssigned(): boolean {
@@ -112,6 +122,7 @@ export function isScopeActive(): boolean {
 export async function isVisibleInScope(id: string, type: 'window' | 'session'): Promise<boolean> {
   if (!(await isInStaticScope(id, type))) return false;
   if (!humanAssigned) return true;
+  await grantsReady;
   return type === 'session' ? isSessionGranted(id) : isWindowVisible(id);
 }
 
@@ -125,6 +136,7 @@ export async function isVisibleInScope(id: string, type: 'window' | 'session'): 
 export async function isInScope(id: string, type: 'pane' | 'window' | 'session'): Promise<boolean> {
   if (!(await isInStaticScope(id, type))) return false;
   if (!humanAssigned) return true;
+  await grantsReady;
   return isInGrantedScope(id, type);
 }
 
@@ -183,20 +195,47 @@ async function isInStaticScope(id: string, type: 'pane' | 'window' | 'session'):
 /**
  * Assert a resource is in scope. Throws if not.
  */
+export function formatBusyError(paneId: string, busyBy: BusyHolder): string {
+  const who = busyBy.mcpClient && busyBy.cwd
+    ? `${busyBy.mcpClient} in ${busyBy.cwd}`
+    : busyBy.cwd || busyBy.mcpClient || busyBy.host || 'another agent';
+  const op = busyBy.operation ? ` (${busyBy.operation})` : '';
+  const elapsedSec = Math.max(0, Math.round((Date.now() - busyBy.since) / 1000));
+  const since = elapsedSec > 0 ? `, active for ${elapsedSec}s` : '';
+  return `Pane ${paneId} is busy: currently in use by ${who}${op}${since}. Wait a moment and retry, or use capture-pane to inspect the pane.`;
+}
+
+export class PaneBusyError extends Error {
+  constructor(
+    readonly paneId: string,
+    readonly busyBy: BusyHolder,
+  ) {
+    super(formatBusyError(paneId, busyBy));
+    this.name = 'PaneBusyError';
+  }
+}
+
 /**
  * Asked immediately before an action, so a human who takes a pane back in
  * dispatch is obeyed at the next action rather than at the next reconnect.
  * Listings do not go through here: they are local and must stay cheap.
  */
 type ActionConfirmer = (id: string, type: 'pane' | 'window' | 'session') => Promise<boolean>;
+type PaneLocker = (paneId: string, opts: { operation: string; grantTarget?: string }) => Promise<AcquireResult>;
 
 let confirmAction: ActionConfirmer | null = null;
+let paneLocker: PaneLocker | null = null;
 
 export function setActionConfirmer(confirmer: ActionConfirmer | null): void {
   confirmAction = confirmer;
 }
 
+export function setPaneLocker(locker: PaneLocker | null): void {
+  paneLocker = locker;
+}
+
 export async function assertInScope(id: string, type: 'pane' | 'window' | 'session'): Promise<void> {
+  if (humanAssigned) await grantsReady;
   if (humanAssigned) await dropGrantsFromAnotherServer();
   if (!(await isInScope(id, type))) {
     const scopeLabel = scopeMode === 'window' ? 'window' : 'session';
@@ -205,6 +244,56 @@ export async function assertInScope(id: string, type: 'pane' | 'window' | 'sessi
   if (humanAssigned && confirmAction && !(await confirmAction(id, type))) {
     throw new Error(`Access denied: ${type} ${id} was taken back.`);
   }
+}
+
+/**
+ * Check scope/grants AND acquire a dispatch busy lease for an exclusive pane
+ * operation (executing a command, uploading/downloading files, etc.). Returns
+ * an idempotent release callback that the caller must invoke once the pane is
+ * idle again. Throws `PaneBusyError` when another agent is currently busy on
+ * the same pane.
+ */
+export async function acquirePaneAccess(paneId: string, operation: string): Promise<() => void> {
+  if (humanAssigned) await grantsReady;
+  if (humanAssigned) await dropGrantsFromAnotherServer();
+  if (!(await isInStaticScope(paneId, 'pane'))) {
+    const scopeLabel = scopeMode === 'window' ? 'window' : 'session';
+    throw new Error(`Access denied: pane ${paneId} is not in the allowed ${scopeLabel} scope.`);
+  }
+  if (!humanAssigned) return () => {};
+
+  let grantTarget = grantTargetForPane(paneId, '');
+  if (!grantTarget) {
+    try {
+      const windowId = await executeTmux(['display-message', '-p', '-t', paneId, '#{window_id}']);
+      grantTarget = grantTargetForPane(paneId, windowId);
+    } catch {
+      grantTarget = null;
+    }
+  }
+  if (!grantTarget) {
+    const scopeLabel = scopeMode === 'window' ? 'window' : 'session';
+    throw new Error(`Access denied: pane ${paneId} is not in the allowed ${scopeLabel} scope.`);
+  }
+
+  if (paneLocker) {
+    const outcome = await paneLocker(paneId, {
+      operation,
+      ...(grantTarget !== paneId ? { grantTarget } : {}),
+    });
+    if (outcome.status === 'revoked') {
+      throw new Error(`Access denied: pane ${paneId} was taken back.`);
+    }
+    if (outcome.status === 'busy') {
+      throw new PaneBusyError(paneId, outcome.busyBy);
+    }
+    return outcome.release;
+  }
+
+  if (confirmAction && !(await confirmAction(paneId, 'pane'))) {
+    throw new Error(`Access denied: pane ${paneId} was taken back.`);
+  }
+  return () => {};
 }
 
 /**

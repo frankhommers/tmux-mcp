@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { GrantKind } from './grants.js';
 import { isPaneGranted, isWindowGranted } from './grants.js';
 import { listAllPanes, getPaneLocation, executeTmux, tmuxServerFingerprint, windowTag } from './tmux.js';
+import { classifyTitle, isLocalPosixShell, parseShellMode, type ShellMode } from './pane-shell.js';
 import {
   isExcludedPane,
   getScopeMode,
@@ -20,6 +21,10 @@ export interface Candidate {
   sessionId: string;
   /** The `@dispatch` tag a human put on it, when there is one. */
   tag?: string;
+  /** The `@mcp_shell` a human set on it, when there is one. */
+  shell?: ShellMode;
+  /** Otherwise the shell it seems to run, from passive hints only. A guess to prefill, never applied. */
+  shellGuess?: ShellMode;
 }
 
 export type Answer =
@@ -32,6 +37,10 @@ export type Answer =
       sessionId?: string;
       /** The tmux server the target was resolved on, so a grant knows where it holds. */
       tmuxServer?: string;
+      /** The shell the human said the target runs, to store as its `@mcp_shell`. */
+      shell?: ShellMode;
+      /** Other live agents already holding this target (double assignment warning). */
+      sharedWith?: string[];
     }
   | { status: 'denied'; reason?: string; via: string };
 
@@ -171,6 +180,7 @@ export async function buildCandidates(kind: GrantKind): Promise<Candidate[]> {
         windowId: pane.windowId,
         sessionId: pane.sessionId,
         ...(pane.tag ? { tag: pane.tag } : {}),
+        ...shellHint(pane.shell, pane.currentCommand, pane.title),
       });
     } else {
       if (seenWindows.has(pane.windowId)) continue;
@@ -187,13 +197,37 @@ export async function buildCandidates(kind: GrantKind): Promise<Candidate[]> {
   if (kind === 'window') {
     const tags = await Promise.all(candidates.map(candidate => windowTag(candidate.id)));
     tags.forEach((tag, index) => { if (tag) candidates[index].tag = tag; });
+    const shells = await Promise.all(candidates.map(candidate => windowTag(candidate.id, '@mcp_shell')));
+    shells.forEach((shell, index) => {
+      const mode = parseShellMode(shell);
+      if (mode && mode !== 'detect') candidates[index].shell = mode;
+    });
   }
   return candidates;
 }
 
-/** A candidate as it goes over the wire: no tmux internals, the tag only when set. */
-export function wireCandidate(candidate: Candidate): { id: string; label: string; tag?: string } {
-  return { id: candidate.id, label: candidate.label, ...(candidate.tag ? { tag: candidate.tag } : {}) };
+/**
+ * What a candidate is known or seen to run. Passive only: building a
+ * candidate list must never type into a pane.
+ */
+export function shellHint(option: string, currentCommand: string, title: string): { shell?: ShellMode; shellGuess?: ShellMode } {
+  const set = parseShellMode(option);
+  if (set && set !== 'detect') return { shell: set };
+  if (classifyTitle(title) === 'windows') return { shellGuess: 'windows' };
+  // A local shell runs on this very machine.
+  if (isLocalPosixShell(currentCommand)) return { shellGuess: process.platform === 'darwin' ? 'macos' : 'linux' };
+  return {};
+}
+
+/** A candidate as it goes over the wire: no tmux internals, optional fields only when set. */
+export function wireCandidate(candidate: Candidate): { id: string; label: string; tag?: string; shell?: ShellMode; shellGuess?: ShellMode } {
+  return {
+    id: candidate.id,
+    label: candidate.label,
+    ...(candidate.tag ? { tag: candidate.tag } : {}),
+    ...(candidate.shell ? { shell: candidate.shell } : {}),
+    ...(candidate.shellGuess ? { shellGuess: candidate.shellGuess } : {}),
+  };
 }
 
 /**

@@ -21,6 +21,19 @@ export interface GrantRecord {
 
 const grants = new Map<string, GrantRecord>();
 
+const changeListeners: Array<() => void> = [];
+
+/** Called after every change to what is held, so it can be saved. */
+export function onGrantsChanged(listener: () => void): void {
+  changeListeners.push(listener);
+}
+
+function changed(): void {
+  for (const listener of changeListeners) {
+    try { listener(); } catch { /* a listener must not break grant bookkeeping */ }
+  }
+}
+
 /**
  * The tmux server these grants were made against, as `socket:pid:start_time`.
  *
@@ -40,6 +53,7 @@ export function bindGrantsToServer(fingerprint: string): string[] {
   const dropped = servedBy === null ? [] : [...grants.keys()];
   if (servedBy !== null) grants.clear();
   servedBy = fingerprint;
+  if (dropped.length > 0) changed();
   return dropped;
 }
 
@@ -57,6 +71,7 @@ export function forgetGrantsOn(fingerprint: string): string[] {
   const dropped = [...grants.keys()];
   grants.clear();
   servedBy = null;
+  if (dropped.length > 0) changed();
   return dropped;
 }
 
@@ -68,11 +83,19 @@ export function forgetGrantsOn(fingerprint: string): string[] {
 export function addGrant(record: GrantRecord, fingerprint: string): void {
   bindGrantsToServer(fingerprint);
   grants.set(record.id, { since: Date.now(), ...record });
+  changed();
 }
 
 export function isPaneGranted(paneId: string, windowId: string): boolean {
   if (grants.get(paneId)?.kind === 'pane') return true;
   return isWindowGranted(windowId);
+}
+
+/** The grant id authorising a pane: the pane itself, or its enclosing window. */
+export function grantTargetForPane(paneId: string, windowId: string): string | null {
+  if (grants.get(paneId)?.kind === 'pane') return paneId;
+  if (windowId && grants.get(windowId)?.kind === 'window') return windowId;
+  return null;
 }
 
 export function isWindowGranted(windowId: string): boolean {
@@ -109,7 +132,9 @@ export function listGrants(): GrantRecord[] {
 
 /** Take a grant back. Returns whether anything was actually held. */
 export function revokeGrant(id: string): boolean {
-  return grants.delete(id);
+  const held = grants.delete(id);
+  if (held) changed();
+  return held;
 }
 
 /**
@@ -128,6 +153,7 @@ export function pruneGrants(
       removed.push(id);
     }
   }
+  if (removed.length > 0) changed();
   return removed;
 }
 

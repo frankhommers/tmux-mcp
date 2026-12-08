@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { readFile, writeFile } from 'node:fs/promises';
 import type { ProgressEmitter } from './progress.js';
+import type { ShellDialect, ShellSource } from './pane-shell.js';
 
 const execFile = promisify(execFileCallback);
 
@@ -39,7 +40,23 @@ interface CommandExecution {
   exitCode?: number;
   rawMode?: boolean;
   capturedOutput?: string;
+  /** The wrapper the command was typed with. */
+  dialect?: ShellDialect;
+  /** Where that dialect came from, for error messages. */
+  shellSource?: ShellSource;
+  /** Set once the start marker has failed to appear within the grace period. */
+  startMissing?: boolean;
 }
+
+/**
+ * How long a tracked command may go without printing its start marker before
+ * we conclude it never ran (typically: the pane runs another shell than the
+ * wrapper was built for). PowerShell can take a few seconds to start.
+ */
+export const START_MARKER_GRACE_MS = 10_000;
+
+/** cmd.exe refuses longer lines; the Windows wrapper must fit in one. */
+export const WINDOWS_MAX_LINE = 8191;
 
 /**
  * Maximum base64 payload size in characters.
@@ -448,6 +465,10 @@ export interface ExecuteCommandOptions {
   // command. Useful for tools that send huge inline payloads (file-upload,
   // file-download) and don't want the payload duplicated in the banner.
   displayLabel?: string;
+  /** Which wrapper to type. Default 'posix'. */
+  dialect?: ShellDialect;
+  /** Where the dialect came from; shown when the command fails to start. */
+  shellSource?: ShellSource;
 }
 
 // Execute a command in a tmux pane and track its execution
@@ -474,18 +495,23 @@ export async function executeCommand(
     command: sanitizedCommand,
     status: 'pending',
     startTime: new Date(),
-    rawMode: rawMode || effectiveNoEnter
+    rawMode: rawMode || effectiveNoEnter,
+    dialect: opts.dialect ?? 'posix',
+    ...(opts.shellSource ? { shellSource: opts.shellSource } : {}),
   }
-
-   // Store command in tracking map
-  activeCommands.set(commandId, commandExec);
 
   let fullCommand: string;
   if (rawMode || effectiveNoEnter) {
     fullCommand = command;
-  } else {
+  } else if (commandExec.dialect === 'posix') {
     fullCommand = buildWrappedCommand(commandExec, sanitizedCommand, opts.timeoutSeconds, opts.suppressHistory, opts.displayLabel);
+  } else {
+    // Throws when the line would not fit; nothing has been typed yet then.
+    fullCommand = buildPowerShellCommand(commandExec, sanitizedCommand, opts.timeoutSeconds, opts.suppressHistory, opts.displayLabel);
   }
+
+  // Store command in tracking map
+  activeCommands.set(commandId, commandExec);
 
   // Send the command to the tmux pane
   if (effectiveNoEnter) {
@@ -578,7 +604,12 @@ export async function checkCommandStatus(commandId: string): Promise<CommandExec
 
   const snapshot = parseCommandOutput(command, content);
   if (!snapshot) {
-    command.result = "Command output could not be captured properly";
+    if (Date.now() - command.startTime.getTime() >= START_MARKER_GRACE_MS) {
+      command.startMissing = true;
+      command.result = startMissingMessage(command, content);
+    } else {
+      command.result = "Command output could not be captured properly";
+    }
     return command;
   }
 
@@ -746,6 +777,91 @@ function buildWrappedCommand(
   return suppress ? ` ${line}` : line;
 }
 
+/** A PowerShell single-quoted literal. PowerShell also closes on typographic quotes. */
+export function psQuote(s: string): string {
+  return "'" + s.replace(/['‘’‚‛]/g, m => m + m) + "'";
+}
+
+/**
+ * The PowerShell script that runs one tracked command and prints its markers.
+ * `Out-Host` keeps output ordered before the end marker (default formatting
+ * may buffer tables); the exit code is the native one, else 1 when a cmdlet
+ * reported an error.
+ */
+export function buildPowerShellScript(
+  idShort: string,
+  userCmd: string,
+  timeoutSeconds?: number,
+  displayLabel?: string,
+): string {
+  // Capped: on Windows every character costs ~2.7 of cmd's 8191 once encoded,
+  // and the banner would otherwise repeat the whole command.
+  const fullLabel = `# Running: ${displayLabel ?? userCmd}`;
+  const labelText = fullLabel.length > 120 ? `${fullLabel.slice(0, 117)}...` : fullLabel;
+  const separator = '#'.repeat(Math.min(labelText.length, 80));
+  const lines = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    `Write-Host ${psQuote(separator)}`,
+    `Write-Host ${psQuote(labelText)}`,
+    ...(timeoutSeconds === undefined ? [] : [`Write-Host ${psQuote(`# (timeout: ${timeoutSeconds}s via Ctrl-C)`)}`]),
+    `Write-Host ${psQuote(separator)}`,
+    `$U = ${psQuote(userCmd)}`,
+    `Write-Host ('TMUX' + '_MCP_START_${idShort}')`,
+    '$global:LASTEXITCODE = 0',
+    '$e0 = $Error.Count',
+    'try { Invoke-Expression $U | Out-Host } catch { $_ | Out-Host }',
+    '$c = if ($LASTEXITCODE) { $LASTEXITCODE } elseif ($Error.Count -gt $e0) { 1 } else { 0 }',
+    "Write-Host ''",
+    `Write-Host ('TMUX' + '_MCP_DONE_${idShort}_' + $c)`,
+    'exit $c',
+  ];
+  return lines.join('\n');
+}
+
+/**
+ * The line typed for a Windows (or pwsh) pane. The script travels as
+ * UTF-16LE base64 in -EncodedCommand, so nothing needs quoting for whichever
+ * shell reads the line — cmd, PowerShell and Git Bash all just start
+ * PowerShell with it — and the markers cannot appear in the typed echo.
+ */
+function buildPowerShellCommand(
+  command: CommandExecution,
+  userCmd: string,
+  timeoutSeconds?: number,
+  suppressHistory?: boolean,
+  displayLabel?: string,
+): string {
+  const script = buildPowerShellScript(command.id.slice(0, 8), userCmd, timeoutSeconds, displayLabel);
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  const binary = command.dialect === 'pwsh' ? 'pwsh' : 'powershell';
+  const line = `${binary} -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${encoded}`;
+  const full = suppressHistory !== false ? ` ${line}` : line;
+  if (command.dialect === 'windows' && full.length > WINDOWS_MAX_LINE) {
+    throw new Error(
+      `Command too long for a Windows pane: the encoded line is ${full.length} characters, ` +
+      `cmd.exe accepts ${WINDOWS_MAX_LINE}. Keep the command under roughly 2800 characters, ` +
+      `or put it in a script with file-upload and run that.`
+    );
+  }
+  return full;
+}
+
+function startMissingMessage(command: CommandExecution, content: string): string {
+  const seconds = Math.round(START_MARKER_GRACE_MS / 1000);
+  const how = command.dialect === 'posix'
+    ? 'a POSIX `sh -c` line'
+    : command.dialect === 'pwsh' ? 'a `pwsh -EncodedCommand` line' : 'a `powershell -EncodedCommand` line';
+  const source = command.shellSource ? ` (shell chosen by: ${command.shellSource})` : '';
+  const tail = content.split('\n').slice(-8).join('\n');
+  return (
+    `The command did not start within ${seconds}s, so it most likely never ran. ` +
+    `tmux-mcp typed ${how}${source}. If the pane runs another shell, or is busy with a program, ` +
+    `call again with shell=windows|macos|linux|pwsh, or let the user set it: ` +
+    `tmux set -p -t ${command.paneId} @mcp_shell <value>. If it is merely queued behind a running program, ` +
+    `it may still run later, untracked.\n\nLast lines of the pane:\n${tail}`
+  );
+}
+
 export type BlockingStatus =
   | 'completed'
   | 'error'
@@ -770,6 +886,8 @@ export interface RunBlockingOptions {
   suppressHistory?: boolean;      // prepend space to dodge history (bash/zsh w/ ignorespace)
   displayLabel?: string;          // override the "# Running: ..." banner text
   progress?: ProgressEmitter;     // emit progress notifications during the wait
+  dialect?: ShellDialect;         // which wrapper to type; default 'posix'
+  shellSource?: ShellSource;           // where the dialect came from, for errors
 }
 
 export interface WaitForPaneContentOptions {
@@ -798,6 +916,8 @@ export interface CommandContentWaitOptions {
   pollIntervalMs?: number;
   suppressHistory?: boolean;
   progress?: ProgressEmitter;
+  dialect?: ShellDialect;
+  shellSource?: ShellSource;
 }
 
 function createLineMatcher(pattern: string, regex: boolean = false): (line: string) => boolean {
@@ -832,6 +952,8 @@ export async function executeCommandWaitForContent(
   const deadline = Date.now() + opts.timeoutSeconds * 1000;
   const commandId = await executeCommand(paneId, command, {
     suppressHistory: opts.suppressHistory,
+    dialect: opts.dialect,
+    shellSource: opts.shellSource,
   });
   const pollIntervalMs = opts.pollIntervalMs ?? 500;
   let commandState = getCommand(commandId);
@@ -865,13 +987,13 @@ export async function executeCommandWaitForContent(
       };
     }
 
-    if (commandState.status !== 'pending') {
+    if (commandState.status !== 'pending' || commandState.startMissing) {
       return {
         commandId,
         status: 'exited_without_match',
         commandStatus: commandState.status,
         exitCode: commandState.exitCode ?? null,
-        output,
+        output: commandState.startMissing ? (commandState.result ?? '') : output,
       };
     }
 
@@ -913,7 +1035,10 @@ export async function runBlocking(
     timeoutSeconds: opts.timeoutSeconds,
     suppressHistory: opts.suppressHistory,
     displayLabel: opts.displayLabel,
+    dialect: opts.dialect,
+    shellSource: opts.shellSource,
   });
+  const posix = (opts.dialect ?? 'posix') === 'posix';
 
   // Polling deadline. When a timeout was requested, give a generous +10s
   // safety net: the inline `timeout` binary (if present on the target) may
@@ -929,8 +1054,9 @@ export async function runBlocking(
     if (status && status.status !== 'pending') {
       const exitCode = status.exitCode ?? null;
       // 124 = SIGTERM from `timeout`; 137 = SIGKILL (via --kill-after, not
-      // currently used but covered for safety).
-      if (wantsTimeout && (exitCode === 124 || exitCode === 137)) {
+      // currently used but covered for safety). Only the POSIX wrapper uses
+      // a timeout binary; elsewhere these are ordinary exit codes.
+      if (posix && wantsTimeout && (exitCode === 124 || exitCode === 137)) {
         return {
           commandId,
           status: 'timed_out_interrupted',
@@ -944,6 +1070,11 @@ export async function runBlocking(
         exitCode,
         output: status.result ?? '',
       };
+    }
+
+    // Never started: waiting longer only hides the cause.
+    if (status?.startMissing) {
+      return { commandId, status: 'error', exitCode: null, output: status.result ?? '' };
     }
 
     // Successful poll (status returned, command still pending) — eligible to
@@ -1184,6 +1315,8 @@ export interface FileUploadOptions {
   content?: string;
   permissions?: string;
   suppressHistory?: boolean;
+  dialect?: ShellDialect;
+  shellSource?: ShellSource;
 }
 
 export interface FileTransferResult {
@@ -1220,6 +1353,10 @@ export async function uploadFile(opts: FileUploadOptions): Promise<FileTransferR
     );
   }
 
+  if (opts.dialect && opts.dialect !== 'posix') {
+    return uploadFilePowerShell(opts, base64, originalSize);
+  }
+
   const destSQ = shellSingleQuote(opts.destinationPath);
   // Detect base64 decode flag: GNU uses -d, macOS uses -D.
   // Probe by decoding a known value and checking the result.
@@ -1253,11 +1390,80 @@ export async function uploadFile(opts: FileUploadOptions): Promise<FileTransferR
   };
 }
 
+/**
+ * Base64 characters per upload step on Windows. The step's script is sent
+ * UTF-16LE base64-encoded (x2.67) and must fit cmd.exe's line limit together
+ * with the wrapper, so a 128KB payload takes some 70 steps.
+ */
+const WINDOWS_UPLOAD_CHUNK = 1800;
+
+/**
+ * Upload for PowerShell panes: no base64/gzip binaries needed, .NET decodes.
+ * Large payloads are staged in a temp file over several steps first.
+ */
+async function uploadFilePowerShell(
+  opts: FileUploadOptions,
+  base64: string,
+  originalSize: number,
+): Promise<FileTransferResult> {
+  if (opts.permissions) {
+    throw new Error('permissions (chmod) is not supported on Windows/PowerShell panes');
+  }
+  const chunkSize = opts.dialect === 'windows' ? WINDOWS_UPLOAD_CHUNK : 60000;
+  const dest = psQuote(opts.destinationPath);
+  const temp = `(Join-Path ([IO.Path]::GetTempPath()) 'tmux-mcp-${uuidv4().slice(0, 8)}.b64')`;
+  const decode = (source: string) => [
+    `$d = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(${dest})`,
+    `$i = New-Object IO.MemoryStream(,[Convert]::FromBase64String(${source}))`,
+    '$z = New-Object IO.Compression.GZipStream($i, [IO.Compression.CompressionMode]::Decompress)',
+    '$o = [IO.File]::Create($d)',
+    'try { $z.CopyTo($o) } finally { $o.Close(); $z.Close() }',
+  ].join('\n');
+
+  const steps: string[] = [];
+  if (base64.length <= chunkSize) {
+    steps.push(decode(`'${base64}'`));
+  } else {
+    const chunks: string[] = [];
+    for (let i = 0; i < base64.length; i += chunkSize) chunks.push(base64.slice(i, i + chunkSize));
+    chunks.forEach((chunk, index) => {
+      const write = index === 0 ? 'WriteAllText' : 'AppendAllText';
+      steps.push(`$t = ${temp}\n[IO.File]::${write}($t, '${chunk}')`);
+    });
+    steps.push(`$t = ${temp}\n${decode('[IO.File]::ReadAllText($t)')}\nRemove-Item -LiteralPath $t`);
+  }
+
+  for (let index = 0; index < steps.length; index++) {
+    const part = steps.length > 1 ? ` part ${index + 1}/${steps.length}` : '';
+    const result = await runBlocking(opts.paneId, steps[index], {
+      timeoutSeconds: 30,
+      suppressHistory: opts.suppressHistory,
+      displayLabel: `file-upload → ${opts.destinationPath} (${originalSize}B raw, ${base64.length}B base64)${part}`,
+      dialect: opts.dialect,
+      shellSource: opts.shellSource,
+    });
+    if (result.status !== 'completed') {
+      return {
+        status: 'error',
+        message: `Upload failed at step ${index + 1}/${steps.length} (exit ${result.exitCode}): ${result.output}`,
+        bytesTransferred: 0,
+      };
+    }
+  }
+  return {
+    status: 'completed',
+    message: `Successfully uploaded ${originalSize} bytes to ${opts.destinationPath}`,
+    bytesTransferred: originalSize,
+  };
+}
+
 export interface FileDownloadOptions {
   paneId: string;
   sourcePath: string;
   destinationPath?: string;
   suppressHistory?: boolean;
+  dialect?: ShellDialect;
+  shellSource?: ShellSource;
 }
 
 export interface FileDownloadResult {
@@ -1268,13 +1474,23 @@ export interface FileDownloadResult {
 }
 
 export async function downloadFile(opts: FileDownloadOptions): Promise<FileDownloadResult> {
-  const srcSQ = shellSingleQuote(opts.sourcePath);
-  const cmd = `gzip -c ${srcSQ} | base64`;
+  const cmd = opts.dialect && opts.dialect !== 'posix'
+    ? [
+      `$p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(${psQuote(opts.sourcePath)})`,
+      '$b = [IO.File]::ReadAllBytes($p)',
+      '$m = New-Object IO.MemoryStream',
+      '$z = New-Object IO.Compression.GZipStream($m, [IO.Compression.CompressionMode]::Compress)',
+      '$z.Write($b, 0, $b.Length); $z.Close()',
+      '[Convert]::ToBase64String($m.ToArray(), [Base64FormattingOptions]::InsertLineBreaks)',
+    ].join('\n')
+    : `gzip -c ${shellSingleQuote(opts.sourcePath)} | base64`;
 
   const result = await runBlocking(opts.paneId, cmd, {
     timeoutSeconds: 30,
     suppressHistory: opts.suppressHistory,
     displayLabel: `file-download ← ${opts.sourcePath}`,
+    dialect: opts.dialect,
+    shellSource: opts.shellSource,
   });
 
   if (result.status !== 'completed' || result.exitCode !== 0) {
@@ -1455,6 +1671,8 @@ export interface TmuxPaneInventory {
    * its window, so tagging a window tags every pane in it.
    */
   tag: string;
+  /** The pane's `@mcp_shell` option (inherited from its window), or ''. */
+  shell: string;
   title: string;
 }
 
@@ -1484,13 +1702,13 @@ const INVENTORY_SEP = '|~|';
 export async function listAllPanes(): Promise<TmuxPaneInventory[]> {
   const format = [
     '#{pane_id}', '#{window_id}', '#{session_id}', '#{session_name}',
-    '#{window_name}', '#{pane_index}', '#{pane_current_command}', `#{${DISPATCH_TAG_OPTION}}`, '#{pane_title}',
+    '#{window_name}', '#{pane_index}', '#{pane_current_command}', `#{${DISPATCH_TAG_OPTION}}`, `#{${SHELL_OPTION_NAME}}`, '#{pane_title}',
   ].join(INVENTORY_SEP);
   const output = await executeTmux(['list-panes', '-a', '-F', format]);
   if (!output) return [];
   return output.split('\n').flatMap(line => {
     const f = line.split(INVENTORY_SEP);
-    if (f.length < 9) return [];
+    if (f.length < 10) return [];
     return [{
       paneId: f[0],
       windowId: f[1],
@@ -1500,8 +1718,9 @@ export async function listAllPanes(): Promise<TmuxPaneInventory[]> {
       paneIndex: f[5],
       currentCommand: f[6],
       tag: f[7].trim(),
+      shell: f[8].trim(),
       // A title containing the separator would otherwise be truncated.
-      title: f.slice(8).join(INVENTORY_SEP),
+      title: f.slice(9).join(INVENTORY_SEP),
     }];
   });
 }
@@ -1511,12 +1730,26 @@ export async function listAllPanes(): Promise<TmuxPaneInventory[]> {
  * list-windows format: there `#{@dispatch}` resolves through the active pane,
  * so a tag on one pane would seem to cover the whole window.
  */
-export async function windowTag(windowId: string): Promise<string> {
+export async function windowTag(windowId: string, option: string = DISPATCH_TAG_OPTION): Promise<string> {
   try {
-    return (await executeTmux(['show-options', '-wqv', '-t', windowId, DISPATCH_TAG_OPTION])).trim();
+    return (await executeTmux(['show-options', '-wqv', '-t', windowId, option])).trim();
   } catch {
     return '';
   }
+}
+
+/** Same as pane-shell's SHELL_OPTION; repeated here to keep tmux.ts free of runtime imports. */
+const SHELL_OPTION_NAME = '@mcp_shell';
+
+/**
+ * Record which shell a pane (or every pane of a window) runs, as a human
+ * said when handing it over. null clears it, so detection applies again.
+ */
+export async function setShellOption(target: string, kind: 'pane' | 'window', value: string | null): Promise<void> {
+  const scope = kind === 'pane' ? '-p' : '-w';
+  await executeTmux(value === null
+    ? ['set-option', scope, '-u', '-t', target, SHELL_OPTION_NAME]
+    : ['set-option', scope, '-t', target, SHELL_OPTION_NAME, value]);
 }
 
 /** Every window id on the tmux server. Used to prune stale grants. */

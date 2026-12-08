@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
-import { executeTmux } from '../build/tmux.js';
+import { executeTmux, getPaneLocation } from '../build/tmux.js';
+import { saveSessionGrants } from '../build/grant-store.js';
 
 const run = promisify(execFile);
 
@@ -143,6 +144,32 @@ test('requests shows what the agent suggested, marked as its own', async () => {
     assert.match(stdout, new RegExp(`suggests ${paneId.replace('%', '\\%')}`),
       `the suggestion should be visible from the shell too, got:\n${stdout}`);
   } finally {
+    await executeTmux(['kill-session', '-t', sessionName]);
+  }
+});
+
+test('requests and grant warn when a pane is already assigned to another session', async () => {
+  const { dir, id, paneId, sessionName } = await withRequest();
+  const otherSession = `cli-double-assign-${process.pid}-${randomUUID()}`;
+  try {
+    const loc = await getPaneLocation(paneId);
+    await saveSessionGrants(otherSession, [{
+      kind: 'pane',
+      id: paneId,
+      windowId: loc.windowId,
+      sessionId: loc.sessionId,
+      since: Date.now(),
+    }]);
+
+    const { stdout: reqOut } = await cli(dir, ['requests']);
+    assert.match(reqOut, /WARNING: already assigned/);
+    assert.ok(reqOut.includes(otherSession));
+
+    const { stdout: grantOut, stderr: grantErr } = await cli(dir, ['grant', id, paneId]);
+    assert.match(grantOut, /Granted/);
+    assert.match(grantErr, /Warning:.*already assigned.*double assignment/i);
+  } finally {
+    await saveSessionGrants(otherSession, []).catch(() => {});
     await executeTmux(['kill-session', '-t', sessionName]);
   }
 });

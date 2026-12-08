@@ -674,3 +674,109 @@ test('a tmux server that is gone is reported to dispatch', async () => {
     }
   });
 });
+
+test('acquire keeps the socket open while a lease is held and releases when done', async () => {
+  await withFakeUi((socket, message) => {
+    acceptHandshake(socket, message);
+    if (message.type === 'acquire') {
+      socket.send(JSON.stringify({ type: 'acquired', id: message.id, status: 'granted' }));
+    }
+  }, async ui => {
+    const agent = makeAgent(ui.url, { lingerMs: 80 });
+    try {
+      const outcome = await agent.acquire('%3', { operation: 'execute-command-wait-for-exit' });
+      assert.equal(outcome.status, 'granted');
+      // Still connected well past lingerMs while lease is active.
+      await new Promise(r => setTimeout(r, 200));
+      assert.equal(agent.connected, true);
+
+      outcome.release();
+      const released = await ui.waitFor('release');
+      assert.equal(released.target, '%3');
+
+      // After releasing, linger timer drops the idle socket.
+      await new Promise(r => setTimeout(r, 200));
+      assert.equal(agent.connected, false);
+    } finally {
+      agent.stop();
+    }
+  });
+});
+
+test('acquire returns busy without revoking the local grant', async () => {
+  let revoked = false;
+  await withFakeUi((socket, message) => {
+    acceptHandshake(socket, message);
+    if (message.type === 'acquire') {
+      socket.send(JSON.stringify({
+        type: 'acquired',
+        id: message.id,
+        status: 'busy',
+        busyBy: { host: 'mbp', cwd: '/Users/frank/Repos/other', mcpClient: 'opencode', operation: 'execute-command-wait-for-exit', since: Date.now() - 2000 },
+      }));
+    }
+  }, async ui => {
+    const agent = makeAgent(ui.url, {
+      onRevoke: () => { revoked = true; return true; },
+    });
+    try {
+      const outcome = await agent.acquire('%3', { operation: 'execute-command-wait-for-exit' });
+      assert.equal(outcome.status, 'busy');
+      assert.equal(outcome.busyBy.cwd, '/Users/frank/Repos/other');
+      assert.equal(revoked, false, 'busy must never revoke the grant');
+    } finally {
+      agent.stop();
+    }
+  });
+});
+
+test('acquire falls back to check/verdict against a < 1.11 dispatch peer', async () => {
+  await withFakeUi((socket, message) => {
+    if (message.type === 'hello') {
+      socket.send(JSON.stringify({ type: 'welcome', protocolVersion: '1.9', account: 'tester' }));
+    }
+    if (message.type === 'check') {
+      socket.send(JSON.stringify({ type: 'verdict', id: message.id, allowed: true }));
+    }
+  }, async ui => {
+    const agent = makeAgent(ui.url);
+    try {
+      const outcome = await agent.acquire('%3', { operation: 'execute-command-wait-for-exit' });
+      assert.equal(outcome.status, 'granted');
+      assert.ok(ui.received.some(m => m.type === 'check'));
+      assert.ok(!ui.received.some(m => m.type === 'acquire'));
+    } finally {
+      agent.stop();
+    }
+  });
+});
+
+test('answer with sharedWith forwards the double-assignment holders to onAnswer', async () => {
+  const answers = [];
+  await withFakeUi((socket, message) => {
+    acceptHandshake(socket, message);
+    if (message.type === 'request') {
+      socket.send(JSON.stringify({
+        type: 'answer',
+        id: message.id,
+        target: '%3',
+        sharedWith: ['opencode in /Users/frank/Repos/other'],
+      }));
+    }
+  }, async ui => {
+    const agent = makeAgent(ui.url, {
+      onAnswer: async (id, answer) => {
+        answers.push([id, answer]);
+        return { ok: true, target: answer.target };
+      },
+    });
+    try {
+      agent.offer(REQUEST);
+      await ui.waitFor('result');
+      assert.equal(answers.length, 1);
+      assert.deepEqual(answers[0][1].sharedWith, ['opencode in /Users/frank/Repos/other']);
+    } finally {
+      agent.stop();
+    }
+  });
+});

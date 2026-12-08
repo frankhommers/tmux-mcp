@@ -5,8 +5,24 @@ import {
   resolveRequestsDir,
   writeAnswerFile,
 } from './requests-dir.js';
-import { listAllPanes } from './tmux.js';
+import { listAllPanes, setShellOption } from './tmux.js';
+import { parseShellMode, SHELL_MODES } from './pane-shell.js';
+import { listAllSessionGrants } from './grant-store.js';
 import type { PaneRequest } from './requests.js';
+
+/** Map target id -> session ids that currently hold it in tmux's grant store. */
+async function existingTargetHolders(): Promise<Map<string, string[]>> {
+  const map = new Map<string, string[]>();
+  const sessions = await listAllSessionGrants().catch(() => []);
+  for (const entry of sessions) {
+    for (const grant of entry.grants) {
+      const list = map.get(grant.id) ?? [];
+      if (!list.includes(entry.sessionId)) list.push(entry.sessionId);
+      map.set(grant.id, list);
+    }
+  }
+  return map;
+}
 
 /**
  * The panes or windows that may be assigned to a request *right now*.
@@ -57,7 +73,7 @@ export async function runGrantCli(argv: string[]): Promise<number> {
   const rest = argv.slice(1);
   const { values, positionals } = parseArgs({
     args: rest,
-    options: { 'requests-dir': { type: 'string' } },
+    options: { 'requests-dir': { type: 'string' }, 'shell': { type: 'string' } },
     allowPositionals: true,
   });
   const dir = resolveRequestsDir(values['requests-dir'] as string | undefined);
@@ -68,6 +84,7 @@ export async function runGrantCli(argv: string[]): Promise<number> {
       console.log('No pending pane requests.');
       return 0;
     }
+    const holders = await existingTargetHolders();
     for (const request of requests) {
       const ageSeconds = Math.round((Date.now() - request.createdAt) / 1000);
       const suggested = request.suggested ? `  [agent suggests ${request.suggested}]` : '';
@@ -75,12 +92,14 @@ export async function runGrantCli(argv: string[]): Promise<number> {
       // Listed live, so a pane opened since the request shows up here.
       const targets = await liveTargets(request);
       for (const target of targets) {
-        console.log(`    ${target.label}`);
+        const heldBy = holders.get(target.id);
+        const warning = heldBy && heldBy.length > 0 ? `  [WARNING: already assigned to ${heldBy.join(', ')}]` : '';
+        console.log(`    ${target.label}${warning}`);
       }
       if (targets.length === 0) {
         console.log(`    (no assignable ${request.kind} right now)`);
       }
-      console.log(`    grant with: tmux-mcp grant ${request.id} <target>`);
+      console.log(`    grant with: tmux-mcp grant ${request.id} <target> [--shell=windows|macos|linux]`);
     }
     return 0;
   }
@@ -105,7 +124,13 @@ export async function runGrantCli(argv: string[]): Promise<number> {
 
   const target = positionals[1];
   if (!target) {
-    console.error(`Usage: tmux-mcp grant ${requestId} <target>`);
+    console.error(`Usage: tmux-mcp grant ${requestId} <target> [--shell=${SHELL_MODES.join('|')}]`);
+    return 1;
+  }
+  const shellValue = values['shell'] as string | undefined;
+  const shell = shellValue === undefined ? null : parseShellMode(shellValue);
+  if (shellValue !== undefined && !shell) {
+    console.error(`Unknown --shell '${shellValue}'. Use one of: ${SHELL_MODES.join(', ')}.`);
     return 1;
   }
   const targets = await liveTargets(request);
@@ -116,7 +141,16 @@ export async function runGrantCli(argv: string[]): Promise<number> {
     return 1;
   }
 
+  // Warn on double assignments when another session already holds this target.
+  const holders = await existingTargetHolders();
+  const existing = holders.get(target);
+  if (existing && existing.length > 0) {
+    console.warn(`Warning: ${target} is already assigned to session(s): ${existing.join(', ')} (double assignment).`);
+  }
+
+  // Set before the answer lands, so the agent's first command already uses it.
+  if (shell) await setShellOption(target, request.kind, shell === 'detect' ? null : shell);
   await writeAnswerFile(dir, requestId, 'grant', target);
-  console.log(`Granted ${target} for ${requestId}.`);
+  console.log(`Granted ${target} for ${requestId}${shell && shell !== 'detect' ? ` (shell: ${shell})` : ''}.`);
   return 0;
 }

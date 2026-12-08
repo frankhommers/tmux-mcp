@@ -461,3 +461,165 @@ test('dispatch learns which MCP client runs the server', async () => {
     await executeTmux(['kill-session', '-t', sessionName]);
   }
 });
+
+test('two agents sharing one pane via dispatch warn on double assignment and report busy while one runs a command', async () => {
+  const sessionName = `tmux-shared-${process.pid}-${randomUUID()}`;
+  const paneId = await executeTmux(['new-session', '-d', '-s', sessionName, '-P', '-F', '#{pane_id}']);
+
+  // Minimal 1.11 dispatch coordinator for two real MCP server processes.
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise(resolve => wss.once('listening', resolve));
+  const { port } = wss.address();
+  const sockets = new Set();
+  const agentOfSocket = new Map();
+  const holders = new Set(); // agent labels holding paneId
+  const leases = new Map(); // leaseId -> { socket, agent, target, operation, since }
+
+  wss.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('close', () => {
+      sockets.delete(socket);
+      for (const [leaseId, lease] of [...leases]) {
+        if (lease.socket === socket) leases.delete(leaseId);
+      }
+    });
+    socket.on('message', data => {
+      const msg = JSON.parse(String(data));
+      if (msg.type === 'hello') {
+        agentOfSocket.set(socket, msg.agent);
+        socket.send(JSON.stringify({ type: 'welcome', protocolVersion: '1.11', account: 'tester' }));
+      } else if (msg.type === 'request') {
+        const agent = agentOfSocket.get(socket);
+        const sharedWith = [...holders].filter(h => h !== agent?.sessionId);
+        holders.add(agent?.sessionId ?? 'unknown');
+        socket.send(JSON.stringify({
+          type: 'answer',
+          id: msg.id,
+          target: paneId,
+          ...(sharedWith.length > 0 ? { sharedWith } : {}),
+        }));
+      } else if (msg.type === 'check') {
+        socket.send(JSON.stringify({ type: 'verdict', id: msg.id, allowed: true }));
+      } else if (msg.type === 'acquire') {
+        const agent = agentOfSocket.get(socket);
+        const conflict = [...leases.values()].find(
+          l => l.target === msg.target && l.agent?.sessionId !== agent?.sessionId,
+        );
+        if (conflict) {
+          socket.send(JSON.stringify({
+            type: 'acquired',
+            id: msg.id,
+            status: 'busy',
+            busyBy: {
+              host: conflict.agent?.host ?? 'host',
+              cwd: conflict.agent?.cwd ?? '/tmp',
+              mcpClient: conflict.agent?.mcpClient,
+              sessionId: conflict.agent?.sessionId,
+              operation: conflict.operation,
+              since: conflict.since,
+            },
+          }));
+        } else {
+          leases.set(msg.leaseId, { socket, agent, target: msg.target, operation: msg.operation, since: Date.now() });
+          socket.send(JSON.stringify({ type: 'acquired', id: msg.id, status: 'granted' }));
+        }
+      } else if (msg.type === 'release') {
+        leases.delete(msg.leaseId);
+      }
+    });
+  });
+
+  const dirA = await mkdtemp(join(tmpdir(), 'tmux-shared-a-'));
+  const dirB = await mkdtemp(join(tmpdir(), 'tmux-shared-b-'));
+  const clientA = new Client({ name: 'agent-a', version: '1.0.0' });
+  const clientB = new Client({ name: 'agent-b', version: '1.0.0' });
+  const transportA = new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      'build/index.js', '--human-assigned',
+      `--requests-dir=${dirA}`,
+      `--dispatch-url=ws://127.0.0.1:${port}/agent`,
+      '--dispatch-token=device-token',
+      '--session-id=session-a',
+    ],
+    cwd: process.cwd(),
+    stderr: 'pipe',
+  });
+  const transportB = new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      'build/index.js', '--human-assigned',
+      `--requests-dir=${dirB}`,
+      `--dispatch-url=ws://127.0.0.1:${port}/agent`,
+      '--dispatch-token=device-token',
+      '--session-id=session-b',
+    ],
+    cwd: process.cwd(),
+    stderr: 'pipe',
+  });
+
+  try {
+    await clientA.connect(transportA);
+    await clientB.connect(transportB);
+
+    // Agent A gets the pane first (no double-assignment warning).
+    const grantA = await clientA.callTool({
+      name: 'request-pane',
+      arguments: { reason: 'agent A work', timeoutSeconds: 20 },
+    });
+    assert.ok(!grantA.isError, resultText(grantA));
+    assert.ok(!resultText(grantA).includes('Warning: double assignment'));
+
+    // Agent B gets the SAME pane (double-assignment warning appears).
+    const grantB = await clientB.callTool({
+      name: 'request-pane',
+      arguments: { reason: 'agent B work', timeoutSeconds: 20 },
+    });
+    assert.ok(!grantB.isError, resultText(grantB));
+    assert.match(resultText(grantB), /Warning: double assignment/);
+
+    // Agent A launches an async tracked command that runs for ~2s.
+    const started = await clientA.callTool({
+      name: 'execute-command-async',
+      arguments: { paneId, command: 'sleep 2 && echo AGENT_A_DONE' },
+    });
+    assert.ok(!started.isError, resultText(started));
+
+    // While Agent A's command is running, Agent B is told the pane is busy.
+    const busyAttempt = await clientB.callTool({
+      name: 'execute-command-wait-for-exit',
+      arguments: { paneId, command: 'echo AGENT_B_BLOCKED' },
+    });
+    assert.equal(busyAttempt.isError, true);
+    assert.match(resultText(busyAttempt), /is busy/i);
+    assert.match(resultText(busyAttempt), /agent-a/);
+
+    // Agent B can still inspect the pane with capture-pane (grant was NOT revoked).
+    const captured = await clientB.callTool({
+      name: 'capture-pane',
+      arguments: { paneId, lines: '20' },
+    });
+    assert.ok(!captured.isError, resultText(captured));
+
+    // Wait for Agent A's async command to finish and its lease to auto-release.
+    const deadline = Date.now() + 10_000;
+    while (leases.size > 0 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(leases.size, 0, 'Agent A lease should auto-release once async command finishes');
+
+    // Now Agent B can run its command cleanly on the shared pane.
+    const afterFree = await clientB.callTool({
+      name: 'execute-command-wait-for-exit',
+      arguments: { paneId, command: 'echo AGENT_B_OK' },
+    });
+    assert.ok(!afterFree.isError, resultText(afterFree));
+    assert.match(resultText(afterFree), /AGENT_B_OK/);
+  } finally {
+    await transportA.close().catch(() => {});
+    await transportB.close().catch(() => {});
+    for (const s of sockets) s.close();
+    await new Promise(resolve => wss.close(resolve));
+    await executeTmux(['kill-session', '-t', sessionName]).catch(() => {});
+  }
+});

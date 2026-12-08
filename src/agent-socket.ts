@@ -4,13 +4,31 @@ import { tmuxServerFingerprint } from './tmux.js';
 import {
   PROTOCOL_VERSION,
   isCompatible,
+  supportsProtocol,
   parseDispatchMessage,
   type AgentIdentity,
+  type BusyHolder,
   type ServerToDispatch,
   type DispatchToServer,
   type WireCandidate,
   type WireGrant,
 } from './protocol.js';
+
+export type AcquireResult =
+  | { status: 'granted'; release: () => void }
+  | { status: 'revoked' }
+  | { status: 'busy'; busyBy: BusyHolder };
+
+type AcquireOutcome =
+  | { status: 'granted' | 'revoked' }
+  | { status: 'busy'; busyBy: BusyHolder };
+
+interface ActiveLease {
+  leaseId: string;
+  target: string;
+  operation?: string;
+  grantTarget?: string;
+}
 
 /**
  * The MCP server's side of the dispatch connection.
@@ -27,7 +45,7 @@ export interface AgentSocketOptions {
   scope: string;
   clientVersion: string;
   /** Called when dispatch answers. Returns what became of that answer. */
-  onAnswer: (id: string, answer: { target: string } | { deny: true; reason?: string })
+  onAnswer: (id: string, answer: { target: string; shell?: string; sharedWith?: string[] } | { deny: true; reason?: string })
     => Promise<{ ok: true; target: string } | { ok: false; error: string }>;
   /** Called when dispatch asks for a fresh candidate list. */
   onRefresh: (id: string) => Promise<WireCandidate[]>;
@@ -82,6 +100,7 @@ export class AgentSocket {
   private backoff = BACKOFF_START_MS;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private handshaken = false;
+  private peerProtocolVersion: string | null = null;
   /** Set when dispatch refused us: retrying would just be refused again. */
   private refused = false;
   private closing = false;
@@ -93,6 +112,8 @@ export class AgentSocket {
   private validating = 0;
   private lingerTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly pendingChecks = new Map<string, (allowed: boolean) => void>();
+  private readonly pendingAcquires = new Map<string, (outcome: AcquireOutcome) => void>();
+  private readonly activeLeases = new Map<string, ActiveLease>();
 
   private readonly instanceId = randomUUID();
 
@@ -120,7 +141,17 @@ export class AgentSocket {
   withdraw(id: string, why: 'expired' | 'answered_elsewhere' | 'shutdown'): void {
     if (!this.open.delete(id)) return;
     if (this.connected) this.send({ type: 'withdraw', id, why });
-    if (this.open.size === 0 && this.validating === 0) this.disconnect();
+    if (!this.hasWork()) this.disconnect();
+  }
+
+  private hasWork(): boolean {
+    return this.open.size > 0
+      || this.reporting
+      || this.inventoryChanged
+      || this.goneServers.size > 0
+      || this.validating > 0
+      || this.activeLeases.size > 0
+      || this.pendingAcquires.size > 0;
   }
 
   /**
@@ -204,6 +235,84 @@ export class AgentSocket {
     });
   }
 
+  /**
+   * Ask dispatch for exclusive busy access to a target while an operation runs.
+   * Combines revocation checking with busy coordination across agents sharing a
+   * pane. While the lease is held, the socket stays open so a crash releases it.
+   *
+   * Falls back to `confirm()` against `< 1.11` dispatch peers, and fails open
+   * when dispatch is unreachable (just like `confirm()`).
+   */
+  async acquire(target: string, opts?: { operation?: string; grantTarget?: string }): Promise<AcquireResult> {
+    if (this.refused || this.closing) return { status: 'granted', release: () => {} };
+    if (!this.connected) {
+      this.ensureConnection();
+      const ready = await this.waitForHandshake();
+      if (!ready) return { status: 'granted', release: () => {} };
+    }
+    if (!supportsProtocol(this.peerProtocolVersion, 11)) {
+      const allowed = await this.confirm(opts?.grantTarget ?? target);
+      return allowed ? { status: 'granted', release: () => {} } : { status: 'revoked' };
+    }
+    const id = randomUUID();
+    const leaseId = randomUUID();
+    const lease: ActiveLease = {
+      leaseId,
+      target,
+      ...(opts?.operation ? { operation: opts.operation } : {}),
+      ...(opts?.grantTarget ? { grantTarget: opts.grantTarget } : {}),
+    };
+    return new Promise<AcquireResult>(resolve => {
+      const timer = setTimeout(() => {
+        this.pendingAcquires.delete(id);
+        this.options.log('warning', `dispatch did not answer about ${target}; using the local grant`);
+        // Release best-effort in case dispatch granted it after our timeout.
+        if (this.connected) this.send({ type: 'release', target, leaseId });
+        this.lingerThenHangUp();
+        resolve({ status: 'granted', release: () => {} });
+      }, this.options.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS);
+      timer.unref?.();
+
+      this.pendingAcquires.set(id, outcome => {
+        clearTimeout(timer);
+        if (outcome.status === 'revoked') {
+          this.options.onRevoke?.(opts?.grantTarget ?? target);
+          this.reportGrants();
+          resolve({ status: 'revoked' });
+          return;
+        }
+        if (outcome.status === 'busy') {
+          this.lingerThenHangUp();
+          resolve({ status: 'busy', busyBy: outcome.busyBy });
+          return;
+        }
+        this.activeLeases.set(leaseId, lease);
+        if (this.lingerTimer) {
+          clearTimeout(this.lingerTimer);
+          this.lingerTimer = null;
+        }
+        let released = false;
+        const release = () => {
+          if (released) return;
+          released = true;
+          this.activeLeases.delete(leaseId);
+          if (this.connected) this.send({ type: 'release', target, leaseId });
+          this.lingerThenHangUp();
+        };
+        resolve({ status: 'granted', release });
+      });
+
+      this.send({
+        type: 'acquire',
+        id,
+        target,
+        leaseId,
+        ...(opts?.operation ? { operation: opts.operation } : {}),
+        ...(opts?.grantTarget ? { grantTarget: opts.grantTarget } : {}),
+      });
+    });
+  }
+
   private async waitForHandshake(): Promise<boolean> {
     const deadline = Date.now() + (this.options.confirmTimeoutMs ?? CONFIRM_TIMEOUT_MS);
     while (Date.now() < deadline) {
@@ -219,7 +328,13 @@ export class AgentSocket {
     // Grants live in this process's memory, so they end with it. Say so while
     // the socket is still up, or dispatch would keep showing a pane nobody
     // holds. There is no dialling in for this: shutdown must not block.
-    if (this.connected && !this.closing) this.send({ type: 'grants', grants: [] });
+    if (this.connected && !this.closing) {
+      for (const lease of this.activeLeases.values()) {
+        this.send({ type: 'release', target: lease.target, leaseId: lease.leaseId });
+      }
+      this.send({ type: 'grants', grants: [] });
+    }
+    this.activeLeases.clear();
     this.closing = true;
     for (const id of [...this.open.keys()]) this.withdraw(id, 'shutdown');
     this.disconnect();
@@ -293,7 +408,8 @@ export class AgentSocket {
       const wasHandshaken = this.handshaken;
       this.socket = null;
       this.handshaken = false;
-      if (this.closing || this.refused || (this.open.size === 0 && !this.reporting && !this.inventoryChanged && this.goneServers.size === 0)) return;
+      this.peerProtocolVersion = null;
+      if (this.closing || this.refused || !this.hasWork()) return;
       if (wasHandshaken) this.options.log('info', 'dispatch service connection lost, reconnecting');
       this.scheduleRetry();
     });
@@ -310,10 +426,23 @@ export class AgentSocket {
           return;
         }
         this.handshaken = true;
+        this.peerProtocolVersion = message.protocolVersion;
         this.backoff = BACKOFF_START_MS;
         // Re-offer everything: this may be a reconnect, and dispatch may have
         // restarted with an empty head since we last spoke.
         for (const request of this.open.values()) this.send({ type: 'request', ...request });
+        if (supportsProtocol(this.peerProtocolVersion, 11)) {
+          for (const lease of this.activeLeases.values()) {
+            this.send({
+              type: 'acquire',
+              id: randomUUID(),
+              target: lease.target,
+              leaseId: lease.leaseId,
+              ...(lease.operation ? { operation: lease.operation } : {}),
+              ...(lease.grantTarget ? { grantTarget: lease.grantTarget } : {}),
+            });
+          }
+        }
         if (this.goneServers.size > 0) this.flushTmuxGone();
         this.flushGrants();
         if (this.options.onValidate) this.flushInventoryChange();
@@ -366,6 +495,17 @@ export class AgentSocket {
         return;
       }
 
+      case 'acquired': {
+        const settle = this.pendingAcquires.get(message.id);
+        if (settle) {
+          this.pendingAcquires.delete(message.id);
+          settle(message.status === 'busy'
+            ? { status: 'busy', busyBy: message.busyBy }
+            : { status: message.status });
+        }
+        return;
+      }
+
       case 'revoke': {
         const revoked = await this.options.onRevoke?.(message.target);
         // Report either way: dispatch's picture was wrong if nothing was held,
@@ -376,8 +516,15 @@ export class AgentSocket {
 
       case 'answer': {
         if (!this.open.has(message.id)) return;
+        const sharedWith = 'target' in message && Array.isArray(message.sharedWith)
+          ? message.sharedWith.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+          : [];
         const answer = 'target' in message
-          ? { target: message.target }
+          ? {
+              target: message.target,
+              ...(typeof message.shell === 'string' ? { shell: message.shell } : {}),
+              ...(sharedWith.length > 0 ? { sharedWith } : {}),
+            }
           : { deny: true as const, reason: message.reason };
         const outcome = await this.options.onAnswer(message.id, answer);
         this.send(outcome.ok
@@ -397,10 +544,10 @@ export class AgentSocket {
   /** Give dispatch a moment to push queued commands, then drop an idle socket. */
   private lingerThenHangUp(): void {
     if (this.lingerTimer) clearTimeout(this.lingerTimer);
+    if (this.activeLeases.size > 0) return;
     this.lingerTimer = setTimeout(() => {
       this.lingerTimer = null;
-      if (this.open.size === 0 && !this.reporting && !this.inventoryChanged && this.goneServers.size === 0
-        && this.validating === 0) this.disconnect();
+      if (!this.hasWork()) this.disconnect();
     }, this.options.lingerMs ?? LINGER_MS);
     this.lingerTimer.unref?.();
   }
@@ -417,7 +564,7 @@ export class AgentSocket {
     this.backoff = Math.min(this.backoff * 2, BACKOFF_MAX_MS);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      if (this.open.size > 0 || this.reporting || this.inventoryChanged || this.goneServers.size > 0) this.ensureConnection();
+      if (this.hasWork()) this.ensureConnection();
     }, delay);
     this.retryTimer.unref?.();
   }
@@ -434,6 +581,7 @@ export class AgentSocket {
     const socket = this.socket;
     this.socket = null;
     this.handshaken = false;
+    this.peerProtocolVersion = null;
     try { socket?.close(); } catch { /* already closed */ }
   }
 }
