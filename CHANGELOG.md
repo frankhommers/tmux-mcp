@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Ctrl-C no longer leaves a pane busy
+
+- A tracked command interrupted with Ctrl-C now still prints its end marker
+  (exit code 130). Before, Ctrl-C took down the whole `sh -c` wrapper, so the
+  command stayed `pending` forever and its busy lease kept the pane marked
+  busy in dispatch until the MCP server exited.
+
 ### Shared panes with busy coordination and double-assignment warnings
 
 - Multiple agents connected through `tmux-dispatch` can now share the same tmux

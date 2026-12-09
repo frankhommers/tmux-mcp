@@ -169,3 +169,16 @@ test('wait-for-exit resolves after a command clears its start marker', async () 
     assert.equal(result.output, '\nfinished\n');
   });
 });
+
+test('an interrupted command still reports its exit, so the pane does not stay busy', async () => {
+  await withFreshPane(async (paneId) => {
+    const commandId = await executeCommand(paneId, 'sleep 30');
+    await waitForStatus(commandId, current => current.status === 'pending' && current.result !== undefined && !current.result.includes('could not be captured'));
+
+    await sendInterrupt(paneId);
+
+    const status = await waitForStatus(commandId, current => current.status !== 'pending');
+    assert.equal(status.status, 'error');
+    assert.equal(status.exitCode, 130);
+  });
+});

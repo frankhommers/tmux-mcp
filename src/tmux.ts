@@ -743,6 +743,12 @@ function buildWrappedCommand(
   // marker. Inline embedding would take the whole wrapper down at parse time,
   // leaving the poller blocked forever.
   // `'` inside userCmd is escaped as `'\''`.
+  //
+  // `trap : INT` keeps the outer sh alive through a Ctrl-C: the command (which
+  // gets the default disposition back) dies, the outer sh carries on and prints
+  // the end marker with exit 130. Without it the whole wrapper died, no end
+  // marker ever appeared, and the command stayed pending, holding its pane's
+  // busy lease until the server exited.
   const userCmdSQ = "'" + userCmd.replace(/'/g, "'\\''") + "'";
 
   let body: string;
@@ -753,6 +759,7 @@ function buildWrappedCommand(
       `echo ${shellSingleQuote(separator)}; ` +
       `U=${userCmdSQ}; ` +
       `${startEcho}; ` +
+      `trap : INT; ` +
       `sh -c "$U"; ` +
       `${endEcho}`;
   } else {
@@ -766,6 +773,7 @@ function buildWrappedCommand(
       `echo ${shellSingleQuote(separator)}; ` +
       `U=${userCmdSQ}; ` +
       `${startEcho}; ` +
+      `trap : INT; ` +
       `\${T:+$T ${timeoutSeconds}s} sh -c "$U"; ` +
       `${endEcho}`;
   }
